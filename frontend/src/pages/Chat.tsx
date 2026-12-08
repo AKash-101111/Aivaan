@@ -4,8 +4,11 @@ import { ChatComposer } from "../components/chat/ChatComposer";
 import { MessageList } from "../components/chat/MessageList";
 import { WelcomeScreen } from "../components/chat/WelcomeScreen";
 import { Sidebar } from "../components/layout/Sidebar";
+import { InstallBanner, IOSInstallModal } from "../components/pwa/InstallPrompt";
+import { OfflineBanner } from "../components/pwa/OfflineBanner";
 import { SettingsModal } from "../components/settings/SettingsModal";
 import { useAuth } from "../context/AuthContext";
+import { usePWAInstall } from "../hooks/usePWAInstall";
 import { api, ApiRequestError } from "../services/api";
 import type { ApiSettings, ChatSession, Message } from "../types";
 
@@ -25,6 +28,15 @@ export function Chat() {
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"general" | "api" | "account">("general");
+
+  const {
+    isInstallable,
+    isDismissed,
+    showIOSModal,
+    setShowIOSModal,
+    promptInstall,
+    dismissInstall,
+  } = usePWAInstall();
 
   const historyEnabled = profile?.chat_history_enabled ?? true;
 
@@ -309,7 +321,7 @@ export function Chat() {
   };
 
   return (
-    <div className="flex h-screen overflow-hidden bg-white dark:bg-[#18181B]">
+    <div className="flex h-[100dvh] overflow-hidden bg-white dark:bg-[#18181B]">
       <Sidebar
         chats={chats}
         activeChatId={activeChatId}
@@ -325,10 +337,13 @@ export function Chat() {
           setSettingsTab(tab);
           setSettingsOpen(true);
         }}
+        canInstallApp={isInstallable}
+        onInstallApp={promptInstall}
       />
 
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
+        <OfflineBanner />
         {/* Top Header */}
         <header className="flex h-14 shrink-0 items-center justify-between px-4 sm:px-6">
           <div className="flex items-center gap-2.5">
@@ -384,6 +399,13 @@ export function Chat() {
           />
         )}
 
+        {/* Optional Dismissible Install Banner */}
+        <InstallBanner
+          visible={isInstallable && !isDismissed}
+          onInstall={promptInstall}
+          onDismiss={dismissInstall}
+        />
+
         {/* Bottom Chat Composer */}
         <ChatComposer
           value={composerValue}
@@ -392,6 +414,11 @@ export function Chat() {
           loading={isGenerating}
         />
       </div>
+
+      <IOSInstallModal
+        isOpen={showIOSModal}
+        onClose={() => setShowIOSModal(false)}
+      />
 
       <SettingsModal
         isOpen={settingsOpen}

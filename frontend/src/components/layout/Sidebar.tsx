@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   Check,
+  Download,
   LogOut,
   MessageSquare,
   Moon,
@@ -32,6 +33,8 @@ interface SidebarProps {
   onRenameChat: (chatId: string, title: string) => Promise<void>;
   onDeleteChat: (chatId: string) => Promise<void>;
   onOpenSettings: (tab?: "general" | "api" | "account") => void;
+  canInstallApp?: boolean;
+  onInstallApp?: () => void;
 }
 
 export function Sidebar({
@@ -46,6 +49,8 @@ export function Sidebar({
   onRenameChat,
   onDeleteChat,
   onOpenSettings,
+  canInstallApp = false,
+  onInstallApp,
 }: SidebarProps) {
   const { profile, user, signOut } = useAuth();
   const { resolvedTheme, toggleTheme } = useTheme();
@@ -259,6 +264,20 @@ export function Sidebar({
 
       {/* Bottom controls */}
       <div className="border-t border-[#E4E4E7] p-2.5 dark:border-[#3F3F46]">
+        {canInstallApp && onInstallApp && (
+          <button
+            type="button"
+            onClick={() => {
+              onInstallApp();
+              onCloseMobile();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium text-[#6366F1] transition hover:bg-[#6366F1]/10 dark:text-[#818CF8]"
+          >
+            <Download className="h-4 w-4" />
+            <span>Install App</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => {
