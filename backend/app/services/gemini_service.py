@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import random
 import threading
@@ -16,18 +17,23 @@ from app.core.security import sanitize_log_text
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_GEMINI_MODELS: tuple[str, ...] = (
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-pro",
-    "gemini-2.0-flash",
+_NON_TEXT_MODEL_SUBSTRINGS = (
+    "embedding",
+    "imagen",
+    "veo",
+    "aqa",
+    "bison",
+    "gecko",
+    "-tts",
+    "native-audio",
+    "robotics",
+    "computer-use",
+    "lyria",
 )
 
-COMPATIBLE_FLASH_FALLBACKS: tuple[str, ...] = (
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
-)
+_MODEL_CACHE_TTL_SECONDS = 600.0
+_model_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_model_cache_lock = threading.Lock()
 
 _FALLBACK_ELIGIBLE_ERROR_CODES = {
     "GEMINI_UNAVAILABLE",
@@ -66,22 +72,64 @@ def _normalize_model_id(name: str) -> str:
 
 
 def get_fallback_model(
-    primary_model: str, preferred_fallback: Optional[str] = None
+    primary_model: str,
+    discovered_models: Optional[list[str]] = None,
+    preferred_fallback: Optional[str] = None,
 ) -> Optional[str]:
-    """Return a compatible Flash fallback model different from primary_model."""
+    """Return a compatible fallback model from discovered models without forcing legacy 2.5 models."""
     primary = _normalize_model_id(primary_model).lower()
     if preferred_fallback:
         cand = _normalize_model_id(preferred_fallback)
         if cand and cand.lower() != primary:
             return cand
-    for candidate in COMPATIBLE_FLASH_FALLBACKS:
-        if candidate.lower() != primary:
-            return candidate
-    return None
+    if not discovered_models:
+        return None
+    normalized = [_normalize_model_id(m) for m in discovered_models if _normalize_model_id(m)]
+    flash_candidates = [
+        m for m in normalized if m.lower() != primary and "flash" in m.lower()
+    ]
+    if flash_candidates:
+        # Prefer flash-lite first if present, otherwise first discovered flash model
+        flash_lite = [m for m in flash_candidates if "flash-lite" in m.lower()]
+        return flash_lite[0] if flash_lite else flash_candidates[0]
+    other_candidates = [m for m in normalized if m.lower() != primary]
+    return other_candidates[0] if other_candidates else None
 
 
 def is_fallback_eligible(exc: AppError) -> bool:
     return exc.error_code in _FALLBACK_ELIGIBLE_ERROR_CODES
+
+
+def _is_compatible_text_model(model_obj: Any) -> bool:
+    raw_name = getattr(model_obj, "name", None) or ""
+    mid = _normalize_model_id(str(raw_name)).lower()
+    if not mid:
+        return False
+    if any(bad in mid for bad in _NON_TEXT_MODEL_SUBSTRINGS):
+        return False
+    actions = getattr(model_obj, "supported_actions", None)
+    if actions is not None:
+        normalized_actions = {str(a).strip() for a in actions}
+        if "generateContent" not in normalized_actions:
+            return False
+    return "gemini" in mid or "gemma" in mid
+
+
+def pick_default_model(models: list[dict[str, Any]]) -> Optional[str]:
+    """Pick a sensible default model from discovered models without forcing 2.5."""
+    if not models:
+        return None
+    ids = [m["id"] for m in models]
+    non_25_flash = [
+        mid for mid in ids
+        if "flash" in mid.lower() and not mid.lower().startswith("gemini-2.5-")
+    ]
+    if non_25_flash:
+        return non_25_flash[0]
+    any_flash = [mid for mid in ids if "flash" in mid.lower()]
+    if any_flash:
+        return any_flash[0]
+    return ids[0]
 
 
 def _enum_name(value: Any) -> str:
@@ -93,10 +141,10 @@ def _enum_name(value: Any) -> str:
 
 def _build_thinking_config(model: str) -> Optional[types.ThinkingConfig]:
     mid = _normalize_model_id(model).lower()
-    if "2.5-flash" in mid or "flash-lite" in mid:
-        return types.ThinkingConfig(thinking_budget=0)
     if "gemini-4" in mid or "gemini-3" in mid:
         return types.ThinkingConfig(thinking_level="LOW")
+    if "2.5-flash" in mid or "flash-lite" in mid:
+        return types.ThinkingConfig(thinking_budget=0)
     return None
 
 
@@ -210,10 +258,14 @@ def _extract_text_or_raise(response: Any, context: str = "generation") -> str:
     raise AssertionError("Unreachable")
 
 
-def _map_gemini_error(exc: Exception, model: Optional[str] = None) -> AppError:
+def _map_gemini_error(
+    exc: Exception,
+    model: Optional[str] = None,
+    discovered_models: Optional[list[str]] = None,
+) -> AppError:
     if isinstance(exc, AppError):
         if model and is_fallback_eligible(exc) and not exc.fallback_model:
-            exc.fallback_model = get_fallback_model(model)
+            exc.fallback_model = get_fallback_model(model, discovered_models=discovered_models)
         return exc
 
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)):
@@ -224,7 +276,7 @@ def _map_gemini_error(exc: Exception, model: Optional[str] = None) -> AppError:
             detail="504 — Request timed out",
             retryable=True,
             action="retry",
-            fallback_model=get_fallback_model(model) if model else None,
+            fallback_model=get_fallback_model(model, discovered_models=discovered_models) if model else None,
         )
 
     if isinstance(exc, (httpx.ConnectError, httpx.NetworkError, httpx.RemoteProtocolError, ConnectionError)):
@@ -263,7 +315,7 @@ def _map_gemini_error(exc: Exception, model: Optional[str] = None) -> AppError:
                 detail="503 — Service unavailable",
                 retryable=True,
                 action="retry",
-                fallback_model=get_fallback_model(model) if model else None,
+                fallback_model=get_fallback_model(model, discovered_models=discovered_models) if model else None,
             )
 
         if code in (500, 502, 504):
@@ -274,7 +326,7 @@ def _map_gemini_error(exc: Exception, model: Optional[str] = None) -> AppError:
                 detail=f"{code} — Upstream server error",
                 retryable=True,
                 action="retry",
-                fallback_model=get_fallback_model(model) if model else None,
+                fallback_model=get_fallback_model(model, discovered_models=discovered_models) if model else None,
             )
 
         # Invalid or expired API key
@@ -332,7 +384,7 @@ def _map_gemini_error(exc: Exception, model: Optional[str] = None) -> AppError:
                     detail="429 — Rate limit exceeded",
                     retryable=True,
                     action="retry",
-                    fallback_model=get_fallback_model(model) if model else None,
+                    fallback_model=get_fallback_model(model, discovered_models=discovered_models) if model else None,
                 )
             return AppError(
                 status_code=429,
@@ -364,7 +416,7 @@ def _map_gemini_error(exc: Exception, model: Optional[str] = None) -> AppError:
                 detail=f"{code} — Unsupported model",
                 retryable=False,
                 action="change_model",
-                fallback_model=get_fallback_model(model) if model else None,
+                fallback_model=get_fallback_model(model, discovered_models=discovered_models) if model else None,
             )
 
         # Permission denied
@@ -407,10 +459,81 @@ class GeminiService:
     def _build_client(self, api_key: str) -> genai.Client:
         settings = get_settings()
         timeout_ms = int(settings.gemini_timeout_seconds * 1000)
+        http_opts_kwargs: dict[str, Any] = {"timeout": timeout_ms}
+        if settings.gemini_api_version:
+            http_opts_kwargs["api_version"] = settings.gemini_api_version
         return genai.Client(
             api_key=api_key.strip(),
-            http_options=types.HttpOptions(timeout=timeout_ms),
+            http_options=types.HttpOptions(**http_opts_kwargs),
         )
+
+    def _api_key_cache_key(self, api_key: str) -> str:
+        return hashlib.sha256(api_key.strip().encode("utf-8")).hexdigest()
+
+    def get_cached_model_ids(self, api_key: str) -> list[str]:
+        cache_key = self._api_key_cache_key(api_key)
+        with _model_cache_lock:
+            entry = _model_cache.get(cache_key)
+            if not entry:
+                return []
+            ts, models = entry
+            if (time.monotonic() - ts) > _MODEL_CACHE_TTL_SECONDS:
+                _model_cache.pop(cache_key, None)
+                return []
+            return [m["id"] for m in models]
+
+    def _list_available_models_sync(
+        self, api_key: str, force_refresh: bool = False
+    ) -> list[dict[str, Any]]:
+        cache_key = self._api_key_cache_key(api_key)
+        if not force_refresh:
+            with _model_cache_lock:
+                entry = _model_cache.get(cache_key)
+                if entry and (time.monotonic() - entry[0]) <= _MODEL_CACHE_TTL_SECONDS:
+                    return list(entry[1])
+
+        client = self._build_client(api_key)
+        t0 = time.perf_counter()
+        discovered: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for m in client.models.list():
+            if not _is_compatible_text_model(m):
+                continue
+            mid = _normalize_model_id(str(getattr(m, "name", "") or ""))
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            discovered.append(
+                {
+                    "id": mid,
+                    "display_name": getattr(m, "display_name", None) or mid,
+                    "description": getattr(m, "description", None),
+                    "input_token_limit": getattr(m, "input_token_limit", None),
+                    "output_token_limit": getattr(m, "output_token_limit", None),
+                }
+            )
+        duration_ms = (time.perf_counter() - t0) * 1000
+        logger.info(
+            "gemini_models_list count=%d force_refresh=%s duration_ms=%.1f",
+            len(discovered),
+            force_refresh,
+            duration_ms,
+        )
+        with _model_cache_lock:
+            _model_cache[cache_key] = (time.monotonic(), discovered)
+        return list(discovered)
+
+    async def list_available_models(
+        self, api_key: str, force_refresh: bool = False
+    ) -> list[dict[str, Any]]:
+        settings = get_settings()
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(self._list_available_models_sync, api_key, force_refresh),
+                timeout=settings.gemini_timeout_seconds + 5.0,
+            )
+        except Exception as exc:
+            raise _map_gemini_error(exc) from exc
 
     def _build_chat_contents_and_config(
         self,
@@ -539,37 +662,61 @@ class GeminiService:
         self,
         api_key: str,
         model: str,
-        cancel_event: Optional[threading.Event] = None,
     ) -> None:
+        """Validate generation access with a single minimal generation request (no retries)."""
         client = self._build_client(api_key)
         normalized_model = _normalize_model_id(model)
         thinking_cfg = _build_thinking_config(normalized_model)
-        response = self._call_with_transient_retry(
-            lambda: client.models.generate_content(
+        t0 = time.perf_counter()
+        try:
+            response = client.models.generate_content(
                 model=normalized_model,
                 contents=VERIFICATION_PROMPT,
                 config=types.GenerateContentConfig(
                     max_output_tokens=VERIFICATION_MAX_OUTPUT_TOKENS,
                     thinking_config=thinking_cfg,
                 ),
-            ),
-            model=normalized_model,
-            context="verification",
-            cancel_event=cancel_event,
+            )
+        except APIError as exc:
+            if getattr(exc, "code", None) == 400 and "THINKING" in str(exc).upper():
+                response = client.models.generate_content(
+                    model=normalized_model,
+                    contents=VERIFICATION_PROMPT,
+                    config=types.GenerateContentConfig(
+                        max_output_tokens=VERIFICATION_MAX_OUTPUT_TOKENS,
+                    ),
+                )
+            else:
+                duration_ms = (time.perf_counter() - t0) * 1000
+                logger.warning(
+                    "gemini_verify_error model=%s status=%s duration_ms=%.1f",
+                    normalized_model,
+                    getattr(exc, "code", None),
+                    duration_ms,
+                )
+                raise
+        duration_ms = (time.perf_counter() - t0) * 1000
+        logger.info(
+            "gemini_verify model=%s status=200 duration_ms=%.1f",
+            normalized_model,
+            duration_ms,
         )
         _extract_text_or_raise(response, context="verification")
 
     async def verify_model_generation(self, api_key: str, model: str) -> None:
+        settings = get_settings()
         normalized_model = _normalize_model_id(model)
-        cancel_event = threading.Event()
         try:
             await asyncio.wait_for(
-                asyncio.to_thread(self._verify_model_sync, api_key, normalized_model, cancel_event),
-                timeout=self._outer_timeout_seconds(),
+                asyncio.to_thread(self._verify_model_sync, api_key, normalized_model),
+                timeout=settings.gemini_timeout_seconds + 5.0,
             )
         except Exception as exc:
-            cancel_event.set()
-            raise _map_gemini_error(exc, model=normalized_model) from exc
+            raise _map_gemini_error(
+                exc,
+                model=normalized_model,
+                discovered_models=self.get_cached_model_ids(api_key),
+            ) from exc
 
     def _generate_sync(
         self,
@@ -641,7 +788,11 @@ class GeminiService:
             )
         except Exception as exc:
             cancel_event.set()
-            raise _map_gemini_error(exc, model=normalized_model) from exc
+            raise _map_gemini_error(
+                exc,
+                model=normalized_model,
+                discovered_models=self.get_cached_model_ids(api_key),
+            ) from exc
 
     async def generate_response_stream(
         self,
@@ -661,6 +812,7 @@ class GeminiService:
 
         def worker() -> None:
             client = self._build_client(api_key)
+            cached_models = self.get_cached_model_ids(api_key)
             use_thinking = True
             emitted_any = False
             last_chunk: Any = None
@@ -725,12 +877,14 @@ class GeminiService:
                             return
                         continue
                     loop.call_soon_threadsafe(
-                        queue.put_nowait, ("error", _map_gemini_error(exc, model=normalized_model))
+                        queue.put_nowait,
+                        ("error", _map_gemini_error(exc, model=normalized_model, discovered_models=cached_models)),
                     )
                     return
                 except AppError as exc:
                     loop.call_soon_threadsafe(
-                        queue.put_nowait, ("error", _map_gemini_error(exc, model=normalized_model))
+                        queue.put_nowait,
+                        ("error", _map_gemini_error(exc, model=normalized_model, discovered_models=cached_models)),
                     )
                     return
                 except Exception as exc:
@@ -751,7 +905,8 @@ class GeminiService:
                             return
                         continue
                     loop.call_soon_threadsafe(
-                        queue.put_nowait, ("error", _map_gemini_error(exc, model=normalized_model))
+                        queue.put_nowait,
+                        ("error", _map_gemini_error(exc, model=normalized_model, discovered_models=cached_models)),
                     )
                     return
 
@@ -765,7 +920,11 @@ class GeminiService:
                     kind, payload = await asyncio.wait_for(queue.get(), timeout=per_event_timeout)
                 except asyncio.TimeoutError as exc:
                     cancel_event.set()
-                    raise _map_gemini_error(exc, model=normalized_model) from exc
+                    raise _map_gemini_error(
+                        exc,
+                        model=normalized_model,
+                        discovered_models=self.get_cached_model_ids(api_key),
+                    ) from exc
 
                 if kind == "chunk":
                     yield payload

@@ -71,14 +71,30 @@ def _extract_gemini_config(
         if requested_model and requested_model.strip()
         else (api_settings.get("selected_model") or get_settings().gemini_model)
     )
-    model = _normalize_model_id(str(raw_model))
+    model = _normalize_model_id(str(raw_model or ""))
+    if not model:
+        raise AppError(
+            status_code=400,
+            error_code="UNSUPPORTED_MODEL",
+            message="No Gemini model is selected. Please choose a model in Settings → API Integration.",
+            action="change_model",
+        )
     preferred_language = profile.get("preferred_language") or "English"
     return api_key, model, preferred_language
 
 
-def _serialize_sse_error(exc: AppError, primary_model: str) -> dict:
+def _discovered_ids(gemini: GeminiService, api_key: str) -> list[str]:
+    fn = getattr(gemini, "get_cached_model_ids", None)
+    return fn(api_key) if callable(fn) else []
+
+
+def _serialize_sse_error(
+    exc: AppError, primary_model: str, discovered_models: Optional[list[str]] = None
+) -> dict:
     fallback_hint = exc.fallback_model or (
-        get_fallback_model(primary_model) if is_fallback_eligible(exc) else None
+        get_fallback_model(primary_model, discovered_models=discovered_models)
+        if is_fallback_eligible(exc)
+        else None
     )
     err_obj = {
         "code": exc.error_code,
@@ -112,8 +128,11 @@ async def _generate_with_optional_fallback(
         )
         return reply_text, model, False
     except AppError as exc:
+        discovered = _discovered_ids(gemini, api_key)
         if allow_fallback and is_fallback_eligible(exc):
-            fb = get_fallback_model(model, fallback_model)
+            fb = get_fallback_model(
+                model, discovered_models=discovered, preferred_fallback=fallback_model
+            )
             if fb and fb != model:
                 logger.info(
                     "gemini_fallback user_id=%s from_model=%s to_model=%s reason=%s",
@@ -130,7 +149,9 @@ async def _generate_with_optional_fallback(
                 )
                 return reply_text, fb, True
         if is_fallback_eligible(exc) and not exc.fallback_model:
-            exc.fallback_model = get_fallback_model(model, fallback_model)
+            exc.fallback_model = get_fallback_model(
+                model, discovered_models=discovered, preferred_fallback=fallback_model
+            )
         raise
 
 
@@ -223,7 +244,11 @@ async def send_message_stream(
                         and body.allow_fallback
                         and is_fallback_eligible(primary_exc)
                     ):
-                        fb = get_fallback_model(model, body.fallback_model)
+                        fb = get_fallback_model(
+                            model,
+                            discovered_models=_discovered_ids(gemini, api_key),
+                            preferred_fallback=body.fallback_model,
+                        )
                         if fb and fb != model:
                             logger.info(
                                 "gemini_stream_fallback user_id=%s from_model=%s to_model=%s reason=%s",
@@ -284,7 +309,7 @@ async def send_message_stream(
                 )
                 yield _sse_event(
                     "error",
-                    {"error": _serialize_sse_error(exc, used_model)},
+                    {"error": _serialize_sse_error(exc, used_model, _discovered_ids(gemini, api_key))},
                 )
 
         return StreamingResponse(temp_event_generator(), media_type="text/event-stream")
@@ -359,7 +384,11 @@ async def send_message_stream(
                     and body.allow_fallback
                     and is_fallback_eligible(primary_exc)
                 ):
-                    fb = get_fallback_model(model, body.fallback_model)
+                    fb = get_fallback_model(
+                        model,
+                        discovered_models=_discovered_ids(gemini, api_key),
+                        preferred_fallback=body.fallback_model,
+                    )
                     if fb and fb != model:
                         logger.info(
                             "gemini_stream_fallback user_id=%s from_model=%s to_model=%s reason=%s",
@@ -439,7 +468,7 @@ async def send_message_stream(
             yield _sse_event(
                 "error",
                 {
-                    "error": _serialize_sse_error(exc, used_model),
+                    "error": _serialize_sse_error(exc, used_model, _discovered_ids(gemini, api_key)),
                     "assistant_message": assistant_err.model_dump(mode="json"),
                 },
             )

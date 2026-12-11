@@ -180,6 +180,17 @@ class FakeGeminiService:
         self.fail_verify = False
         self.last_used_key: str | None = None
         self.last_used_model: str | None = None
+        self.discovered: list[dict] = [
+            {"id": "gemini-3.5-flash-lite", "display_name": "Gemini 3.5 Flash-Lite"},
+            {"id": "gemini-3.8-flash", "display_name": "Gemini 3.8 Flash"},
+            {"id": "gemini-4-hydrogen", "display_name": "Gemini 4 Hydrogen"},
+        ]
+
+    def get_cached_model_ids(self, api_key: str) -> list[str]:
+        return [m["id"] for m in self.discovered]
+
+    async def list_available_models(self, api_key: str, force_refresh: bool = False) -> list[dict]:
+        return list(self.discovered)
 
     async def verify_model_generation(self, api_key: str, model: str) -> None:
         self.last_used_key = api_key
@@ -607,23 +618,35 @@ def test_streaming_chat_and_thinking_config(test_env):
 def test_httpx_timeout_network_and_rate_limit_classification():
     import httpx
 
-    timeout_err = _map_gemini_error(httpx.ReadTimeout("read timed out"), model="gemini-2.5-pro")
+    # Without discovered_models, must not force legacy 2.5 fallbacks
+    no_disc = _map_gemini_error(httpx.ReadTimeout("read timed out"), model="gemini-3.8-flash")
+    assert no_disc.status_code == 504
+    assert no_disc.error_code == "GEMINI_TIMEOUT"
+    assert no_disc.fallback_model is None
+
+    discovered = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"]
+    timeout_err = _map_gemini_error(
+        httpx.ReadTimeout("read timed out"),
+        model="gemini-4-hydrogen",
+        discovered_models=discovered,
+    )
     assert timeout_err.status_code == 504
     assert timeout_err.error_code == "GEMINI_TIMEOUT"
-    assert timeout_err.fallback_model == "gemini-2.5-flash-lite"
+    assert timeout_err.fallback_model == "gemini-3.5-flash-lite"
 
-    conn_err = _map_gemini_error(httpx.ConnectError("dns failed"), model="gemini-2.5-flash")
+    conn_err = _map_gemini_error(httpx.ConnectError("dns failed"), model="gemini-3.8-flash")
     assert conn_err.status_code == 503
     assert conn_err.error_code == "GEMINI_CONNECTION_ERROR"
 
     rate_err = _map_gemini_error(
         APIError(code=429, response_json={"error": {"message": "RATE_LIMIT_EXCEEDED: too many requests per minute"}}),
-        model="gemini-2.5-pro",
+        model="gemini-4-hydrogen",
+        discovered_models=discovered,
     )
     assert rate_err.status_code == 429
     assert rate_err.error_code == "RATE_LIMITED"
     assert rate_err.action == "retry"
-    assert rate_err.fallback_model == "gemini-2.5-flash-lite"
+    assert rate_err.fallback_model == "gemini-3.5-flash-lite"
 
 
 def test_non_transient_errors_are_not_retried(monkeypatch):
@@ -794,3 +817,82 @@ def test_two_users_concurrent_keys_and_models():
         assert "model=gemini-2.5-flash-lite|key_tail=BBBB|prompt=From Bob" == res_b.json()["assistant_message"]["content"]
     finally:
         app.dependency_overrides.clear()
+
+
+def test_dynamic_model_discovery_and_caching(monkeypatch):
+    from app.services.gemini_service import GeminiService, _model_cache, pick_default_model
+
+    _model_cache.clear()
+    list_calls = {"count": 0}
+
+    fake_models = [
+        SimpleNamespace(name="models/gemini-3.5-flash-lite", display_name="Gemini 3.5 Flash-Lite", supported_actions=["generateContent"]),
+        SimpleNamespace(name="models/gemini-3.8-flash", display_name="Gemini 3.8 Flash", supported_actions=["generateContent"]),
+        SimpleNamespace(name="models/gemini-4-hydrogen", display_name="Gemini 4 Hydrogen", supported_actions=["generateContent"]),
+        SimpleNamespace(name="models/text-embedding-004", display_name="Embedding", supported_actions=["embedContent"]),
+        SimpleNamespace(name="models/imagen-3.0-generate-002", display_name="Imagen 3", supported_actions=["generateContent"]),
+    ]
+
+    class FakeSDKClient:
+        def __init__(self):
+            self.models = SimpleNamespace(list=self._list)
+
+        def _list(self):
+            list_calls["count"] += 1
+            return fake_models
+
+    service = GeminiService()
+    monkeypatch.setattr(service, "_build_client", lambda _key: FakeSDKClient())
+
+    first = service._list_available_models_sync("AIzaSyDiscoverKey1234567890", force_refresh=False)
+    ids = [m["id"] for m in first]
+    assert ids == ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"]
+    assert list_calls["count"] == 1
+    assert pick_default_model(first) == "gemini-3.5-flash-lite"
+
+    # Second call uses cache
+    second = service._list_available_models_sync("AIzaSyDiscoverKey1234567890", force_refresh=False)
+    assert [m["id"] for m in second] == ids
+    assert list_calls["count"] == 1
+
+    # force_refresh=True hits API again
+    service._list_available_models_sync("AIzaSyDiscoverKey1234567890", force_refresh=True)
+    assert list_calls["count"] == 2
+
+
+def test_verify_model_single_request_no_retry_on_404(monkeypatch):
+    from app.services.gemini_service import GeminiService
+
+    calls = {"count": 0}
+
+    class FakeSDKClient:
+        def __init__(self):
+            self.models = SimpleNamespace(generate_content=self._gen)
+
+        def _gen(self, **_kwargs):
+            calls["count"] += 1
+            raise APIError(code=404, response_json={"error": {"message": "models/gemini-2.5-flash is not found"}})
+
+    service = GeminiService()
+    monkeypatch.setattr(service, "_build_client", lambda _key: FakeSDKClient())
+
+    with pytest.raises(APIError):
+        service._verify_model_sync("AIzaSyVerifyKey1234567890", "gemini-2.5-flash")
+    assert calls["count"] == 1
+
+
+def test_discover_models_endpoint(test_env):
+    client, _fake_db, _fake_gemini, _enc, _holder = test_env
+
+    res = client.post(
+        "/api/settings/models/discover",
+        json={"api_key": "AIzaSyDiscoverKey1234567890", "force_refresh": True},
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert [m["id"] for m in data["models"]] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+    ]
+    assert data["default_model"] == "gemini-3.5-flash-lite"

@@ -1,8 +1,10 @@
+
 import { supabase } from "./supabase";
 import type {
   ApiErrorPayload,
   ApiSettings,
   ChatSession,
+  DiscoverModelsResult,
   Message,
   SendMessageResult,
   TestApiKeyResult,
@@ -137,6 +139,15 @@ export const api = {
     request<ApiSettings>("/api/settings/model", {
       method: "PATCH",
       body: JSON.stringify({ selected_model: selectedModel }),
+    }),
+
+  discoverModels: (apiKey?: string, forceRefresh = false) =>
+    request<DiscoverModelsResult>("/api/settings/models/discover", {
+      method: "POST",
+      body: JSON.stringify({
+        ...(apiKey ? { api_key: apiKey } : {}),
+        force_refresh: forceRefresh,
+      }),
     }),
 
   deleteApiKey: () =>

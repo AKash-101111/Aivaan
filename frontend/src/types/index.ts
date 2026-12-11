@@ -13,6 +13,19 @@ export interface UserProfile {
   updated_at?: string;
 }
 
+export interface ModelInfo {
+  id: string;
+  display_name: string;
+  description?: string | null;
+  input_token_limit?: number | null;
+  output_token_limit?: number | null;
+}
+
+export interface DiscoverModelsResult {
+  models: ModelInfo[];
+  default_model?: string | null;
+}
+
 export interface ApiSettings {
   provider: "google_gemini";
   has_api_key: boolean;
@@ -20,6 +33,8 @@ export interface ApiSettings {
   configured_model: string;
   selected_model?: string | null;
   available_models?: string[];
+  models?: ModelInfo[];
+  discovery_error?: string | null;
   connection_status: "not_configured" | "saved_unverified" | "verified";
   updated_at: string | null;
 }

@@ -16,7 +16,7 @@ import {
 import { useAuth } from "../../context/AuthContext";
 import { useTheme } from "../../context/ThemeContext";
 import { api, ApiRequestError } from "../../services/api";
-import type { ApiSettings, ThemeMode } from "../../types";
+import type { ApiSettings, ModelInfo, ThemeMode } from "../../types";
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -71,8 +71,12 @@ export function SettingsModal({
   // API Integration state
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [selectedModel, setSelectedModel] = useState(
-    apiSettings?.selected_model || apiSettings?.configured_model || "gemini-2.5-flash"
+    apiSettings?.selected_model || apiSettings?.configured_model || ""
   );
+  const [discoveredModels, setDiscoveredModels] = useState<ModelInfo[]>(
+    apiSettings?.models || []
+  );
+  const [discoveringModels, setDiscoveringModels] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
   const [testingConn, setTestingConn] = useState(false);
   const [savingApi, setSavingApi] = useState(false);
@@ -100,8 +104,9 @@ export function SettingsModal({
       setAccountStatus(null);
       setApiKeyInput("");
       setSelectedModel(
-        apiSettings?.selected_model || apiSettings?.configured_model || "gemini-2.5-flash"
+        apiSettings?.selected_model || apiSettings?.configured_model || ""
       );
+      setDiscoveredModels(apiSettings?.models || []);
       setShowApiKey(false);
       setLocalStatus(null);
       setPreferredLanguage(profile?.preferred_language || "English");
@@ -110,7 +115,7 @@ export function SettingsModal({
     } else if (!isOpen && wasOpenRef.current) {
       setApiKeyInput("");
       setSelectedModel(
-        apiSettings?.selected_model || apiSettings?.configured_model || "gemini-2.5-flash"
+        apiSettings?.selected_model || apiSettings?.configured_model || ""
       );
       setShowApiKey(false);
       setApiFeedback(null);
@@ -163,12 +168,45 @@ export function SettingsModal({
     return "failed";
   };
 
+  const handleDiscoverModels = async (forceRefresh = true) => {
+    if (discoveringModels) return;
+    setDiscoveringModels(true);
+    setApiFeedback(null);
+    try {
+      const res = await api.discoverModels(apiKeyInput.trim() || undefined, forceRefresh);
+      setDiscoveredModels(res.models);
+      if (!selectedModel && res.default_model) {
+        setSelectedModel(res.default_model);
+      } else if (!selectedModel && res.models.length > 0) {
+        setSelectedModel(res.models[0].id);
+      }
+      if (res.models.length === 0) {
+        setApiFeedback({
+          type: "error",
+          text: "No compatible text-generation models were returned for this API key.",
+        });
+      }
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        setLocalStatus(mapErrorToStatus(err));
+        setApiFeedback({ type: "error", text: err.payload.message });
+      } else {
+        setApiFeedback({ type: "error", text: "Failed to discover models." });
+      }
+    } finally {
+      setDiscoveringModels(false);
+    }
+  };
+
   const handleTestConnection = async () => {
     if (testingConn || savingApi) return;
     setTestingConn(true);
     setApiFeedback(null);
     try {
-      const res = await api.testApiKey(apiKeyInput.trim() || undefined, selectedModel);
+      const res = await api.testApiKey(
+        apiKeyInput.trim() || undefined,
+        selectedModel || undefined
+      );
       setLocalStatus("verified");
       setApiFeedback({ type: "success", text: res.message });
     } catch (err) {
@@ -199,12 +237,15 @@ export function SettingsModal({
     setApiFeedback(null);
     try {
       const updated = trimmedKey
-        ? await api.saveApiSettings(trimmedKey, selectedModel)
+        ? await api.saveApiSettings(trimmedKey, selectedModel || undefined)
         : await api.updateSelectedModel(selectedModel);
       setApiKeyInput("");
       setSelectedModel(
         updated.selected_model || updated.configured_model || selectedModel
       );
+      if (updated.models) {
+        setDiscoveredModels(updated.models);
+      }
       setShowApiKey(false);
       setLocalStatus(updated.connection_status === "verified" ? "verified" : null);
       onApiSettingsUpdated(updated);
@@ -511,37 +552,69 @@ export function SettingsModal({
               </div>
 
               <div>
-                <label
-                  htmlFor="gemini-model"
-                  className="block text-xs font-medium text-[#18181B] dark:text-[#FAFAFA]"
-                >
-                  Gemini model
-                </label>
-                <select
-                  id="gemini-model"
-                  value={selectedModel}
-                  onChange={(e) => {
-                    setSelectedModel(e.target.value);
-                    setLocalStatus(null);
-                    setApiFeedback(null);
-                  }}
-                  className="mt-1.5 w-full rounded-xl border border-[#E4E4E7] bg-white px-3.5 py-2.5 text-sm text-[#18181B] focus:border-[#6366F1] focus:outline-none dark:border-[#3F3F46] dark:bg-[#18181B] dark:text-[#FAFAFA]"
-                >
-                  {(
-                    apiSettings?.available_models?.length
-                      ? apiSettings.available_models
-                      : [
-                          "gemini-2.5-flash",
-                          "gemini-2.5-flash-lite",
-                          "gemini-2.5-pro",
-                          "gemini-2.0-flash",
-                        ]
-                  ).map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
+                <div className="flex items-center justify-between">
+                  <label
+                    htmlFor="gemini-model"
+                    className="block text-xs font-medium text-[#18181B] dark:text-[#FAFAFA]"
+                  >
+                    Gemini model
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => handleDiscoverModels(true)}
+                    disabled={discoveringModels || (!apiKeyInput.trim() && !apiSettings?.has_api_key)}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-[#6366F1] hover:underline disabled:opacity-40 dark:text-[#818CF8]"
+                  >
+                    {discoveringModels && <Loader2 className="h-3 w-3 animate-spin" />}
+                    <span>{discoveringModels ? "Discovering..." : "Refresh models"}</span>
+                  </button>
+                </div>
+                {(() => {
+                  const baseList: ModelInfo[] =
+                    discoveredModels.length > 0
+                      ? discoveredModels
+                      : (apiSettings?.available_models || []).map((id) => ({
+                          id,
+                          display_name: id,
+                        }));
+                  const hasSelected =
+                    Boolean(selectedModel) &&
+                    baseList.some((m) => m.id === selectedModel);
+                  const options: ModelInfo[] =
+                    selectedModel && !hasSelected
+                      ? [{ id: selectedModel, display_name: selectedModel }, ...baseList]
+                      : baseList;
+
+                  return (
+                    <select
+                      id="gemini-model"
+                      value={selectedModel}
+                      onChange={(e) => {
+                        setSelectedModel(e.target.value);
+                        setLocalStatus(null);
+                        setApiFeedback(null);
+                      }}
+                      className="mt-1.5 w-full rounded-xl border border-[#E4E4E7] bg-white px-3.5 py-2.5 text-sm text-[#18181B] focus:border-[#6366F1] focus:outline-none dark:border-[#3F3F46] dark:bg-[#18181B] dark:text-[#FAFAFA]"
+                    >
+                      {options.length === 0 ? (
+                        <option value="">
+                          Enter API key and click Refresh models
+                        </option>
+                      ) : (
+                        options.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.display_name && m.display_name !== m.id
+                              ? `${m.display_name} (${m.id})`
+                              : m.id}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  );
+                })()}
+                <p className="mt-1.5 text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
+                  Models are discovered from your API key. Click Test connection to verify generation access.
+                </p>
               </div>
 
               <div>

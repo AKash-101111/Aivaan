@@ -23,6 +23,14 @@ class ProfileUpdateRequest(BaseModel):
     chat_history_enabled: Optional[bool] = None
 
 
+class ModelInfo(BaseModel):
+    id: str
+    display_name: str
+    description: Optional[str] = None
+    input_token_limit: Optional[int] = None
+    output_token_limit: Optional[int] = None
+
+
 class ApiSettingsResponse(BaseModel):
     provider: Literal["google_gemini"] = "google_gemini"
     has_api_key: bool
@@ -30,8 +38,20 @@ class ApiSettingsResponse(BaseModel):
     configured_model: str
     selected_model: Optional[str] = None
     available_models: list[str] = Field(default_factory=list)
+    models: list[ModelInfo] = Field(default_factory=list)
+    discovery_error: Optional[str] = None
     connection_status: Literal["not_configured", "saved_unverified", "verified"] = "not_configured"
     updated_at: Optional[datetime] = None
+
+
+class DiscoverModelsRequest(BaseModel):
+    api_key: Optional[str] = Field(default=None, max_length=256)
+    force_refresh: bool = False
+
+
+class DiscoverModelsResponse(BaseModel):
+    models: list[ModelInfo] = Field(default_factory=list)
+    default_model: Optional[str] = None
 
 
 class TestApiKeyRequest(BaseModel):
