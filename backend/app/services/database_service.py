@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from functools import lru_cache
+import threading
 from typing import Any, Optional
 
 from supabase import Client, create_client
@@ -7,9 +7,14 @@ from supabase import Client, create_client
 from app.core.config import get_settings
 from app.core.exceptions import AppError
 
+_thread_local = threading.local()
 
-@lru_cache(maxsize=1)
+
 def get_supabase_client() -> Client:
+    """Return a thread-local Supabase client so concurrent requests never share one httpx.Client."""
+    client: Optional[Client] = getattr(_thread_local, "supabase_client", None)
+    if client is not None:
+        return client
     settings = get_settings()
     if not settings.is_supabase_configured:
         raise AppError(
@@ -17,7 +22,9 @@ def get_supabase_client() -> Client:
             error_code="SUPABASE_NOT_CONFIGURED",
             message="Supabase backend credentials are not configured.",
         )
-    return create_client(settings.supabase_url, settings.supabase_secret_key)
+    client = create_client(settings.supabase_url, settings.supabase_secret_key)
+    _thread_local.supabase_client = client
+    return client
 
 
 class DatabaseService:

@@ -417,13 +417,12 @@ def test_test_connection_does_not_overwrite_saved_key(test_env):
     assert settings_res.status_code == 200
     assert settings_res.json()["masked_api_key"] == "••••••••ABCD"
 
-    # Empty input tests the existing saved key
+    # Empty input tests the existing saved key using the user's saved selected_model
     saved_test_res = client.post("/api/settings/test", json={})
     assert saved_test_res.status_code == 200
     assert saved_test_res.json()["valid"] is True
     assert saved_test_res.json()["status"] == "verified"
-    from app.core.config import get_settings
-    assert saved_test_res.json()["model"] == get_settings().gemini_model
+    assert saved_test_res.json()["model"] == "gemini-2.5-flash"
 
     # Short invalid key returns friendly 400 error
     bad_res = client.post("/api/settings/test", json={"api_key": "short"})
@@ -603,3 +602,195 @@ def test_streaming_chat_and_thinking_config(test_env):
     assert len(msgs) == 2
     assert msgs[0]["content"] == "Hi"
     assert msgs[1]["content"] == "Hello from stream!"
+
+
+def test_httpx_timeout_network_and_rate_limit_classification():
+    import httpx
+
+    timeout_err = _map_gemini_error(httpx.ReadTimeout("read timed out"), model="gemini-2.5-pro")
+    assert timeout_err.status_code == 504
+    assert timeout_err.error_code == "GEMINI_TIMEOUT"
+    assert timeout_err.fallback_model == "gemini-2.5-flash-lite"
+
+    conn_err = _map_gemini_error(httpx.ConnectError("dns failed"), model="gemini-2.5-flash")
+    assert conn_err.status_code == 503
+    assert conn_err.error_code == "GEMINI_CONNECTION_ERROR"
+
+    rate_err = _map_gemini_error(
+        APIError(code=429, response_json={"error": {"message": "RATE_LIMIT_EXCEEDED: too many requests per minute"}}),
+        model="gemini-2.5-pro",
+    )
+    assert rate_err.status_code == 429
+    assert rate_err.error_code == "RATE_LIMITED"
+    assert rate_err.action == "retry"
+    assert rate_err.fallback_model == "gemini-2.5-flash-lite"
+
+
+def test_non_transient_errors_are_not_retried(monkeypatch):
+    from app.services.gemini_service import GeminiService
+
+    monkeypatch.setattr("app.services.gemini_service.time.sleep", lambda _s: None)
+    service = GeminiService()
+    attempts = {"count": 0}
+
+    def fail_401():
+        attempts["count"] += 1
+        raise APIError(code=401, response_json={"error": {"message": "API_KEY_INVALID"}})
+
+    with pytest.raises(APIError):
+        service._call_with_transient_retry(fail_401, model="gemini-2.5-flash", context="test")
+    assert attempts["count"] == 1
+
+
+def test_optional_flash_fallback_requires_consent(test_env):
+    client, _fake_db, _fake_gemini, _enc, _holder = test_env
+
+    class UnavailableProGeminiService(FakeGeminiService):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[str] = []
+
+        async def generate_response(self, api_key: str, model: str, history: list[dict[str, str]], preferred_language: str = "English") -> str:
+            self.calls.append(model)
+            if model == "gemini-2.5-pro":
+                raise AppError(
+                    status_code=503,
+                    error_code="GEMINI_UNAVAILABLE",
+                    message="Gemini is currently experiencing high demand.",
+                    detail="503 — Service unavailable",
+                    retryable=True,
+                    action="retry",
+                    fallback_model="gemini-2.5-flash-lite",
+                )
+            return f"Fallback reply from {model} using key {api_key[-4:]}"
+
+    pro_gemini = UnavailableProGeminiService()
+    app.dependency_overrides[settings_router.get_gemini] = lambda: pro_gemini
+    app.dependency_overrides[messages.get_gemini] = lambda: pro_gemini
+
+    client.put(
+        "/api/settings/api-key",
+        json={"api_key": "AIzaSyProKey12345678905555", "selected_model": "gemini-2.5-pro"},
+    )
+    chat_id = client.post("/api/chats", json={"title": "Fallback test"}).json()["id"]
+
+    # Without consent: fails with 503 and suggests fallback_model, no silent switch
+    r_no_consent = client.post(f"/api/chats/{chat_id}/messages", json={"content": "Hello"})
+    assert r_no_consent.status_code == 503
+    assert r_no_consent.json()["error"]["fallback_model"] == "gemini-2.5-flash-lite"
+    assert pro_gemini.calls == ["gemini-2.5-pro"]
+
+    # With explicit user consent on retry: uses fallback model and updates message in-place
+    msgs = client.get(f"/api/chats/{chat_id}/messages").json()
+    err_msg_id = msgs[1]["id"]
+    r_consent = client.post(
+        f"/api/chats/{chat_id}/messages/{err_msg_id}/retry",
+        json={"allow_fallback": True, "fallback_model": "gemini-2.5-flash-lite"},
+    )
+    assert r_consent.status_code == 200
+    assert r_consent.json()["model"] == "gemini-2.5-flash-lite"
+    assert "Fallback reply from gemini-2.5-flash-lite" in r_consent.json()["content"]
+    # Still only 1 user message + 1 assistant message (no duplicate)
+    msgs_after = client.get(f"/api/chats/{chat_id}/messages").json()
+    assert len(msgs_after) == 2
+
+
+def test_reuse_user_message_id_and_model_patch(test_env):
+    client, _fake_db, fake_gemini, _enc, _holder = test_env
+
+    client.put(
+        "/api/settings/api-key",
+        json={"api_key": "AIzaSyKeyA12345678901234", "selected_model": "gemini-2.5-flash"},
+    )
+    patch_res = client.patch("/api/settings/model", json={"selected_model": "gemini-2.5-pro"})
+    assert patch_res.status_code == 200
+    assert patch_res.json()["selected_model"] == "gemini-2.5-pro"
+
+    chat_id = client.post("/api/chats", json={"title": "Dedup test"}).json()["id"]
+    first = client.post(f"/api/chats/{chat_id}/messages", json={"content": "Question 1"})
+    assert first.status_code == 200
+    assert fake_gemini.last_used_model == "gemini-2.5-pro"
+    user_msg_id = first.json()["user_message"]["id"]
+
+    # Re-sending with reuse_user_message_id must not create a second user message
+    second = client.post(
+        f"/api/chats/{chat_id}/messages",
+        json={"content": "Question 1", "reuse_user_message_id": user_msg_id},
+    )
+    assert second.status_code == 200
+    all_msgs = client.get(f"/api/chats/{chat_id}/messages").json()
+    user_msgs = [m for m in all_msgs if m["role"] == "user"]
+    assert len(user_msgs) == 1
+
+
+def test_two_users_concurrent_keys_and_models():
+    import asyncio
+    from fastapi import Header
+
+    settings_router._verified_cache.clear()
+    fernet_secret = Fernet.generate_key().decode("utf-8")
+    fake_db = FakeDatabaseService()
+    enc = EncryptionService(fernet_secret)
+
+    class RecordingGeminiService(FakeGeminiService):
+        async def generate_response(self, api_key: str, model: str, history: list[dict[str, str]], preferred_language: str = "English") -> str:
+            await asyncio.sleep(0.02)
+            return f"model={model}|key_tail={api_key[-4:]}|prompt={history[-1]['content']}"
+
+    rec_gemini = RecordingGeminiService()
+
+    def auth_by_header(authorization: str | None = Header(default=None)) -> AuthenticatedUser:
+        if authorization == "Bearer token-alice":
+            return AuthenticatedUser(id="user-alice", email="a@example.com", full_name="Alice", avatar_url=None, auth_provider="email")
+        if authorization == "Bearer token-bob":
+            return AuthenticatedUser(id="user-bob", email="b@example.com", full_name="Bob", avatar_url=None, auth_provider="email")
+        raise AppError(status_code=401, error_code="UNAUTHORIZED", message="Unauthorized")
+
+    app.dependency_overrides[get_current_user] = auth_by_header
+    app.dependency_overrides[settings_router.get_db] = lambda: fake_db
+    app.dependency_overrides[settings_router.get_encryption] = lambda: enc
+    app.dependency_overrides[settings_router.get_gemini] = lambda: rec_gemini
+    app.dependency_overrides[chats.get_db] = lambda: fake_db
+    app.dependency_overrides[messages.get_db] = lambda: fake_db
+    app.dependency_overrides[messages.get_encryption] = lambda: enc
+    app.dependency_overrides[messages.get_gemini] = lambda: rec_gemini
+
+    try:
+        client = TestClient(app)
+        h_alice = {"Authorization": "Bearer token-alice"}
+        h_bob = {"Authorization": "Bearer token-bob"}
+
+        assert client.put(
+            "/api/settings/api-key",
+            headers=h_alice,
+            json={"api_key": "AIzaSyAliceKey123456789AAAA", "selected_model": "gemini-2.5-pro"},
+        ).status_code == 200
+        assert client.put(
+            "/api/settings/api-key",
+            headers=h_bob,
+            json={"api_key": "AIzaSyBobKey12345678900BBBB", "selected_model": "gemini-2.5-flash-lite"},
+        ).status_code == 200
+
+        chat_alice = client.post("/api/chats", headers=h_alice, json={"title": "Alice"}).json()["id"]
+        chat_bob = client.post("/api/chats", headers=h_bob, json={"title": "Bob"}).json()["id"]
+
+        import httpx as real_httpx
+
+        async def run_concurrent():
+            transport = real_httpx.ASGITransport(app=app)
+            async with real_httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+                r_a, r_b = await asyncio.gather(
+                    ac.post(f"/api/chats/{chat_alice}/messages", headers=h_alice, json={"content": "From Alice"}),
+                    ac.post(f"/api/chats/{chat_bob}/messages", headers=h_bob, json={"content": "From Bob"}),
+                )
+                return r_a, r_b
+
+        res_a, res_b = asyncio.run(run_concurrent())
+        assert res_a.status_code == 200
+        assert res_b.status_code == 200
+        assert res_a.json()["assistant_message"]["model"] == "gemini-2.5-pro"
+        assert "model=gemini-2.5-pro|key_tail=AAAA|prompt=From Alice" == res_a.json()["assistant_message"]["content"]
+        assert res_b.json()["assistant_message"]["model"] == "gemini-2.5-flash-lite"
+        assert "model=gemini-2.5-flash-lite|key_tail=BBBB|prompt=From Bob" == res_b.json()["assistant_message"]["content"]
+    finally:
+        app.dependency_overrides.clear()

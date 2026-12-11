@@ -70,6 +70,9 @@ export function SettingsModal({
 
   // API Integration state
   const [apiKeyInput, setApiKeyInput] = useState("");
+  const [selectedModel, setSelectedModel] = useState(
+    apiSettings?.selected_model || apiSettings?.configured_model || "gemini-2.5-flash"
+  );
   const [showApiKey, setShowApiKey] = useState(false);
   const [testingConn, setTestingConn] = useState(false);
   const [savingApi, setSavingApi] = useState(false);
@@ -96,6 +99,9 @@ export function SettingsModal({
       setGeneralStatus(null);
       setAccountStatus(null);
       setApiKeyInput("");
+      setSelectedModel(
+        apiSettings?.selected_model || apiSettings?.configured_model || "gemini-2.5-flash"
+      );
       setShowApiKey(false);
       setLocalStatus(null);
       setPreferredLanguage(profile?.preferred_language || "English");
@@ -103,6 +109,9 @@ export function SettingsModal({
       setFullNameInput(profile?.full_name || user?.user_metadata?.full_name || "");
     } else if (!isOpen && wasOpenRef.current) {
       setApiKeyInput("");
+      setSelectedModel(
+        apiSettings?.selected_model || apiSettings?.configured_model || "gemini-2.5-flash"
+      );
       setShowApiKey(false);
       setApiFeedback(null);
       setLocalStatus(null);
@@ -159,7 +168,7 @@ export function SettingsModal({
     setTestingConn(true);
     setApiFeedback(null);
     try {
-      const res = await api.testApiKey(apiKeyInput.trim() || undefined);
+      const res = await api.testApiKey(apiKeyInput.trim() || undefined, selectedModel);
       setLocalStatus("verified");
       setApiFeedback({ type: "success", text: res.message });
     } catch (err) {
@@ -178,7 +187,7 @@ export function SettingsModal({
   const handleSaveAndApplyApi = async () => {
     if (savingApi || testingConn) return;
     const trimmedKey = apiKeyInput.trim();
-    if (!trimmedKey) {
+    if (!trimmedKey && !apiSettings?.has_api_key) {
       setApiFeedback({
         type: "error",
         text: "Please enter a Gemini API key before saving.",
@@ -189,14 +198,21 @@ export function SettingsModal({
     setSavingApi(true);
     setApiFeedback(null);
     try {
-      const updated = await api.saveApiSettings(trimmedKey);
+      const updated = trimmedKey
+        ? await api.saveApiSettings(trimmedKey, selectedModel)
+        : await api.updateSelectedModel(selectedModel);
       setApiKeyInput("");
+      setSelectedModel(
+        updated.selected_model || updated.configured_model || selectedModel
+      );
       setShowApiKey(false);
-      setLocalStatus("verified");
+      setLocalStatus(updated.connection_status === "verified" ? "verified" : null);
       onApiSettingsUpdated(updated);
       setApiFeedback({
         type: "success",
-        text: "API key verified, encrypted, and saved.",
+        text: trimmedKey
+          ? `API key verified, encrypted, and saved for ${updated.selected_model || updated.configured_model}.`
+          : `Model updated to ${updated.selected_model || updated.configured_model}.`,
       });
     } catch (err) {
       if (err instanceof ApiRequestError) {
@@ -204,7 +220,7 @@ export function SettingsModal({
         setApiFeedback({ type: "error", text: err.payload.message });
       } else {
         setLocalStatus("failed");
-        setApiFeedback({ type: "error", text: "Failed to save API key." });
+        setApiFeedback({ type: "error", text: "Failed to save API settings." });
       }
     } finally {
       setSavingApi(false);
@@ -492,6 +508,40 @@ export function SettingsModal({
                     <span>Remove key</span>
                   </button>
                 )}
+              </div>
+
+              <div>
+                <label
+                  htmlFor="gemini-model"
+                  className="block text-xs font-medium text-[#18181B] dark:text-[#FAFAFA]"
+                >
+                  Gemini model
+                </label>
+                <select
+                  id="gemini-model"
+                  value={selectedModel}
+                  onChange={(e) => {
+                    setSelectedModel(e.target.value);
+                    setLocalStatus(null);
+                    setApiFeedback(null);
+                  }}
+                  className="mt-1.5 w-full rounded-xl border border-[#E4E4E7] bg-white px-3.5 py-2.5 text-sm text-[#18181B] focus:border-[#6366F1] focus:outline-none dark:border-[#3F3F46] dark:bg-[#18181B] dark:text-[#FAFAFA]"
+                >
+                  {(
+                    apiSettings?.available_models?.length
+                      ? apiSettings.available_models
+                      : [
+                          "gemini-2.5-flash",
+                          "gemini-2.5-flash-lite",
+                          "gemini-2.5-pro",
+                          "gemini-2.0-flash",
+                        ]
+                  ).map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div>

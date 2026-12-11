@@ -31,6 +31,8 @@ async function getAccessToken(): Promise<string | null> {
   return data.session?.access_token ?? null;
 }
 
+const REQUEST_TIMEOUT_MS = 155_000;
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = await getAccessToken();
   const headers = new Headers(options.headers);
@@ -41,13 +43,26 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.set("Authorization", `Bearer ${token}`);
   }
 
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
   let response: Response;
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
       ...options,
       headers,
+      signal: options.signal ?? controller.signal,
     });
-  } catch {
+  } catch (err) {
+    window.clearTimeout(timeoutId);
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new ApiRequestError(504, {
+        code: "GEMINI_TIMEOUT",
+        message: "The request timed out before receiving a response. Please try again.",
+        retryable: true,
+        action: "retry",
+      });
+    }
     throw new ApiRequestError(0, {
       code: "NETWORK_ERROR",
       message:
@@ -56,6 +71,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
       action: "retry",
     });
   }
+  window.clearTimeout(timeoutId);
 
   if (response.status === 204) {
     return undefined as T;
@@ -99,16 +115,28 @@ export const api = {
 
   getSettings: () => request<ApiSettings>("/api/settings"),
 
-  testApiKey: (apiKey?: string) =>
+  testApiKey: (apiKey?: string, model?: string) =>
     request<TestApiKeyResult>("/api/settings/test", {
       method: "POST",
-      body: JSON.stringify(apiKey ? { api_key: apiKey } : {}),
+      body: JSON.stringify({
+        ...(apiKey ? { api_key: apiKey } : {}),
+        ...(model ? { model } : {}),
+      }),
     }),
 
-  saveApiSettings: (apiKey: string) =>
+  saveApiSettings: (apiKey: string, selectedModel?: string) =>
     request<ApiSettings>("/api/settings/api-key", {
       method: "PUT",
-      body: JSON.stringify({ api_key: apiKey }),
+      body: JSON.stringify({
+        api_key: apiKey,
+        ...(selectedModel ? { selected_model: selectedModel } : {}),
+      }),
+    }),
+
+  updateSelectedModel: (selectedModel: string) =>
+    request<ApiSettings>("/api/settings/model", {
+      method: "PATCH",
+      body: JSON.stringify({ selected_model: selectedModel }),
     }),
 
   deleteApiKey: () =>
@@ -143,6 +171,9 @@ export const api = {
     payload: {
       content: string;
       model?: string;
+      allow_fallback?: boolean;
+      fallback_model?: string;
+      reuse_user_message_id?: string;
       context_messages?: Array<{ role: "user" | "assistant"; content: string }>;
     }
   ) =>
@@ -155,6 +186,10 @@ export const api = {
     chatId: string,
     payload: {
       content: string;
+      model?: string;
+      allow_fallback?: boolean;
+      fallback_model?: string;
+      reuse_user_message_id?: string;
       context_messages?: Array<{ role: "user" | "assistant"; content: string }>;
     },
     handlers: {
@@ -170,14 +205,27 @@ export const api = {
       headers.set("Authorization", `Bearer ${token}`);
     }
 
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
     let response: Response;
     try {
       response = await fetch(`${API_BASE_URL}/api/chats/${chatId}/messages/stream`, {
         method: "POST",
         headers,
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
-    } catch {
+    } catch (err) {
+      window.clearTimeout(timeoutId);
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw new ApiRequestError(504, {
+          code: "GEMINI_TIMEOUT",
+          message: "The streaming request timed out. Please try again.",
+          retryable: true,
+          action: "retry",
+        });
+      }
       throw new ApiRequestError(0, {
         code: "NETWORK_ERROR",
         message:
@@ -186,6 +234,7 @@ export const api = {
         action: "retry",
       });
     }
+    window.clearTimeout(timeoutId);
 
     if (!response.ok || !response.body) {
       let data: unknown = null;
@@ -255,13 +304,23 @@ export const api = {
     }
   },
 
-  retryMessage: (chatId: string, messageId: string) =>
+  retryMessage: (
+    chatId: string,
+    messageId: string,
+    payload?: { model?: string; allow_fallback?: boolean; fallback_model?: string }
+  ) =>
     request<Message>(`/api/chats/${chatId}/messages/${messageId}/retry`, {
       method: "POST",
+      ...(payload ? { body: JSON.stringify(payload) } : {}),
     }),
 
-  regenerateMessage: (chatId: string, messageId: string) =>
+  regenerateMessage: (
+    chatId: string,
+    messageId: string,
+    payload?: { model?: string; allow_fallback?: boolean; fallback_model?: string }
+  ) =>
     request<Message>(`/api/chats/${chatId}/messages/${messageId}/regenerate`, {
       method: "POST",
+      ...(payload ? { body: JSON.stringify(payload) } : {}),
     }),
 };

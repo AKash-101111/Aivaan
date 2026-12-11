@@ -138,6 +138,7 @@ export function Chat() {
         streamChatId,
         {
           content: text,
+          model: apiSettings?.selected_model || apiSettings?.configured_model,
           context_messages: contextMessages,
         },
         {
@@ -234,12 +235,17 @@ export function Chat() {
     }
   };
 
-  const handleRetry = async (messageId: string) => {
+  const handleRetry = async (
+    messageId: string,
+    options?: { allowFallback?: boolean; fallbackModel?: string }
+  ) => {
     if (isGenerating) return;
     setIsGenerating(true);
 
+    const selectedModel = apiSettings?.selected_model || apiSettings?.configured_model;
+
     if (!historyEnabled || !activeChatId || messageId.startsWith("client-err-") || messageId.startsWith("temp-err-")) {
-      // Retry by re-sending the last user message without duplicating it
+      // Retry by re-sending the last user message without duplicating it in UI or DB
       const idx = messages.findIndex((m) => m.id === messageId);
       const precedingUser = [...messages.slice(0, idx)].reverse().find((m) => m.role === "user");
       if (!precedingUser) {
@@ -252,8 +258,17 @@ export function Chat() {
           .filter((m) => m.status === "completed" && m.id !== precedingUser.id)
           .map((m) => ({ role: m.role, content: m.content }));
 
+        const isPersistedUserMsg =
+          historyEnabled &&
+          Boolean(activeChatId) &&
+          !precedingUser.id.startsWith("temp-user-");
+
         const result = await api.sendMessage(activeChatId || "temporary", {
           content: precedingUser.content,
+          model: selectedModel,
+          allow_fallback: Boolean(options?.allowFallback),
+          fallback_model: options?.fallbackModel,
+          reuse_user_message_id: isPersistedUserMsg ? precedingUser.id : undefined,
           context_messages: contextMessages,
         });
         setMessages((prev) =>
@@ -278,7 +293,11 @@ export function Chat() {
     }
 
     try {
-      const updated = await api.retryMessage(activeChatId, messageId);
+      const updated = await api.retryMessage(activeChatId, messageId, {
+        model: selectedModel,
+        allow_fallback: Boolean(options?.allowFallback),
+        fallback_model: options?.fallbackModel,
+      });
       setMessages((prev) => prev.map((m) => (m.id === messageId ? updated : m)));
     } catch (err) {
       const payload =

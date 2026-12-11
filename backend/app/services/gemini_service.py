@@ -1,9 +1,11 @@
 import asyncio
 import logging
+import random
 import threading
 import time
 from typing import Any, AsyncIterator, Optional
 
+import httpx
 from google import genai
 from google.genai import types
 from google.genai.errors import APIError
@@ -13,6 +15,26 @@ from app.core.exceptions import AppError
 from app.core.security import sanitize_log_text
 
 logger = logging.getLogger(__name__)
+
+SUPPORTED_GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
+)
+
+COMPATIBLE_FLASH_FALLBACKS: tuple[str, ...] = (
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+)
+
+_FALLBACK_ELIGIBLE_ERROR_CODES = {
+    "GEMINI_UNAVAILABLE",
+    "RATE_LIMITED",
+    "GEMINI_TIMEOUT",
+    "UNSUPPORTED_MODEL",
+}
 
 SYSTEM_INSTRUCTION = (
     "You are Aivaan, a helpful general-purpose knowledge assistant. "
@@ -41,6 +63,25 @@ def _normalize_model_id(name: str) -> str:
     while cleaned.startswith("models/"):
         cleaned = cleaned.removeprefix("models/")
     return cleaned.strip()
+
+
+def get_fallback_model(
+    primary_model: str, preferred_fallback: Optional[str] = None
+) -> Optional[str]:
+    """Return a compatible Flash fallback model different from primary_model."""
+    primary = _normalize_model_id(primary_model).lower()
+    if preferred_fallback:
+        cand = _normalize_model_id(preferred_fallback)
+        if cand and cand.lower() != primary:
+            return cand
+    for candidate in COMPATIBLE_FLASH_FALLBACKS:
+        if candidate.lower() != primary:
+            return candidate
+    return None
+
+
+def is_fallback_eligible(exc: AppError) -> bool:
+    return exc.error_code in _FALLBACK_ELIGIBLE_ERROR_CODES
 
 
 def _enum_name(value: Any) -> str:
@@ -169,15 +210,34 @@ def _extract_text_or_raise(response: Any, context: str = "generation") -> str:
     raise AssertionError("Unreachable")
 
 
-def _map_gemini_error(exc: Exception) -> AppError:
+def _map_gemini_error(exc: Exception, model: Optional[str] = None) -> AppError:
     if isinstance(exc, AppError):
+        if model and is_fallback_eligible(exc) and not exc.fallback_model:
+            exc.fallback_model = get_fallback_model(model)
         return exc
 
-    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)):
         return AppError(
             status_code=504,
             error_code="GEMINI_TIMEOUT",
             message="The request to Google Gemini timed out. Please try again.",
+            detail="504 — Request timed out",
+            retryable=True,
+            action="retry",
+            fallback_model=get_fallback_model(model) if model else None,
+        )
+
+    if isinstance(exc, (httpx.ConnectError, httpx.NetworkError, httpx.RemoteProtocolError, ConnectionError)):
+        logger.warning(
+            "Gemini network error model=%s error=%s",
+            model or "unknown",
+            sanitize_log_text(str(exc))[:200],
+        )
+        return AppError(
+            status_code=503,
+            error_code="GEMINI_CONNECTION_ERROR",
+            message="Unable to connect to Gemini due to a network error. Please check your connection and retry.",
+            detail="503 — Network connection error",
             retryable=True,
             action="retry",
         )
@@ -187,7 +247,8 @@ def _map_gemini_error(exc: Exception) -> AppError:
         raw_msg = str(exc)
         upper_msg = raw_msg.upper()
         logger.warning(
-            "Gemini APIError code=%s status=%s detail=%s",
+            "Gemini APIError model=%s code=%s status=%s detail=%s",
+            model or "unknown",
             code,
             getattr(exc, "status", None),
             sanitize_log_text(raw_msg)[:300],
@@ -202,6 +263,7 @@ def _map_gemini_error(exc: Exception) -> AppError:
                 detail="503 — Service unavailable",
                 retryable=True,
                 action="retry",
+                fallback_model=get_fallback_model(model) if model else None,
             )
 
         if code in (500, 502, 504):
@@ -209,8 +271,10 @@ def _map_gemini_error(exc: Exception) -> AppError:
                 status_code=503,
                 error_code="GEMINI_UNAVAILABLE",
                 message="Google Gemini service is temporarily unavailable. Please try again.",
+                detail=f"{code} — Upstream server error",
                 retryable=True,
                 action="retry",
+                fallback_model=get_fallback_model(model) if model else None,
             )
 
         # Invalid or expired API key
@@ -226,6 +290,7 @@ def _map_gemini_error(exc: Exception) -> AppError:
                 status_code=401,
                 error_code="INVALID_API_KEY",
                 message="Your Gemini API key is invalid. Please update your API key in Settings.",
+                detail=f"{code} — Invalid API key",
                 retryable=False,
                 action="update_api_key",
             )
@@ -236,20 +301,38 @@ def _map_gemini_error(exc: Exception) -> AppError:
                 status_code=403,
                 error_code="BILLING_REQUIRED",
                 message="Billing must be enabled on your Google Cloud project to use this Gemini API key.",
+                detail=f"{code} — Billing required",
                 retryable=False,
                 action="update_api_key",
             )
 
         # Quota exceeded vs Rate limit exceeded
         if code == 429 or "RESOURCE_EXHAUSTED" in upper_msg or "QUOTA" in upper_msg:
-            if ("RATE_LIMIT" in upper_msg or "TOO MANY REQUESTS" in upper_msg) and "QUOTA" not in upper_msg:
+            is_hard_quota = (
+                "LIMIT: 0" in upper_msg
+                or "EXCEEDED YOUR CURRENT QUOTA" in upper_msg
+                or "FREE_TIER" in upper_msg
+                or "BILLING" in upper_msg
+            )
+            is_rate_limit = (
+                "RATE_LIMIT" in upper_msg
+                or "RATE LIMIT" in upper_msg
+                or "TOO MANY REQUESTS" in upper_msg
+                or "PER MINUTE" in upper_msg
+                or "PER_MINUTE" in upper_msg
+                or "RPM" in upper_msg
+                or "TPM" in upper_msg
+                or "CONCURRENT" in upper_msg
+            )
+            if is_rate_limit and not is_hard_quota:
                 return AppError(
                     status_code=429,
                     error_code="RATE_LIMITED",
-                    message="Too many requests. Please wait and try again.",
+                    message="Too many requests sent to Gemini. Please wait a moment and try again.",
                     detail="429 — Rate limit exceeded",
                     retryable=True,
                     action="retry",
+                    fallback_model=get_fallback_model(model) if model else None,
                 )
             return AppError(
                 status_code=429,
@@ -269,15 +352,19 @@ def _map_gemini_error(exc: Exception) -> AppError:
                     "NOT_FOUND" in upper_msg
                     or "NOT FOUND" in upper_msg
                     or "NOT SUPPORTED" in upper_msg
+                    or "DEPRECATED" in upper_msg
+                    or "NO LONGER AVAILABLE" in upper_msg
                 )
             )
         ):
             return AppError(
                 status_code=400,
                 error_code="UNSUPPORTED_MODEL",
-                message="The configured Gemini model is currently unavailable for this API key.",
+                message="The selected Gemini model is unavailable or unsupported for this API key.",
+                detail=f"{code} — Unsupported model",
                 retryable=False,
-                action="update_api_key",
+                action="change_model",
+                fallback_model=get_fallback_model(model) if model else None,
             )
 
         # Permission denied
@@ -286,6 +373,7 @@ def _map_gemini_error(exc: Exception) -> AppError:
                 status_code=403,
                 error_code="PERMISSION_DENIED",
                 message="Permission denied for this Gemini API key. Verify your key permissions in Google AI Studio.",
+                detail="403 — Permission denied",
                 retryable=False,
                 action="update_api_key",
             )
@@ -294,11 +382,16 @@ def _map_gemini_error(exc: Exception) -> AppError:
             status_code=502,
             error_code="GEMINI_ERROR",
             message="Gemini could not complete the request. Please try again.",
+            detail=f"{code} — Upstream API error",
             retryable=True,
             action="retry",
         )
 
-    logger.warning("Gemini connection/unexpected error: %s", sanitize_log_text(str(exc))[:200])
+    logger.warning(
+        "Gemini unexpected error model=%s error=%s",
+        model or "unknown",
+        sanitize_log_text(str(exc))[:200],
+    )
     return AppError(
         status_code=503,
         error_code="GEMINI_CONNECTION_ERROR",
@@ -351,32 +444,103 @@ class GeminiService:
         )
         return contents, config
 
-    def _call_with_transient_retry(self, fn: Any) -> Any:
-        """Execute a synchronous Gemini SDK call with up to 3 attempts on 5xx/network errors."""
+    def _is_transient_error(self, exc: Exception) -> bool:
+        if isinstance(exc, AppError):
+            return False
+        if isinstance(
+            exc,
+            (
+                TimeoutError,
+                asyncio.TimeoutError,
+                httpx.TimeoutException,
+                httpx.ConnectError,
+                httpx.NetworkError,
+                httpx.RemoteProtocolError,
+                ConnectionError,
+            ),
+        ):
+            return True
+        if isinstance(exc, APIError):
+            code = getattr(exc, "code", None)
+            if code in (500, 502, 503, 504):
+                return True
+            if code == 429:
+                mapped = _map_gemini_error(exc)
+                return mapped.error_code == "RATE_LIMITED"
+        return False
+
+    def _backoff_delay(self, attempt: int) -> float:
+        return min(8.0, 0.75 * (2**attempt)) + random.uniform(0.0, 0.35)
+
+    def _call_with_transient_retry(
+        self,
+        fn: Any,
+        *,
+        model: str = "unknown",
+        context: str = "generation",
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Any:
+        """Execute a synchronous Gemini SDK call with bounded exponential-backoff retries."""
+        settings = get_settings()
+        max_attempts = 1 + max(0, settings.gemini_max_retries)
         last_exc: Exception | None = None
-        for attempt in range(3):
+
+        for attempt in range(max_attempts):
+            if cancel_event and cancel_event.is_set():
+                raise TimeoutError("Gemini request cancelled due to timeout.")
+            t0 = time.perf_counter()
             try:
-                return fn()
-            except APIError as exc:
-                code = getattr(exc, "code", None)
-                last_exc = exc
-                if code in (500, 502, 503, 504) and attempt < 2:
-                    time.sleep(1.0 * (2**attempt))
-                    continue
-                raise
-            except AppError:
-                raise
+                result = fn()
+                duration_ms = (time.perf_counter() - t0) * 1000
+                logger.info(
+                    "gemini_call context=%s model=%s attempt=%d/%d status=200 duration_ms=%.1f",
+                    context,
+                    model,
+                    attempt + 1,
+                    max_attempts,
+                    duration_ms,
+                )
+                return result
             except Exception as exc:
+                duration_ms = (time.perf_counter() - t0) * 1000
                 last_exc = exc
-                if attempt < 2:
-                    time.sleep(1.0 * (2**attempt))
+                upstream_status = getattr(exc, "code", None) or type(exc).__name__
+                transient = self._is_transient_error(exc)
+                logger.warning(
+                    "gemini_call_error context=%s model=%s attempt=%d/%d upstream_status=%s transient=%s duration_ms=%.1f",
+                    context,
+                    model,
+                    attempt + 1,
+                    max_attempts,
+                    upstream_status,
+                    transient,
+                    duration_ms,
+                )
+                if transient and attempt < max_attempts - 1:
+                    delay = self._backoff_delay(attempt)
+                    if cancel_event:
+                        if cancel_event.wait(delay):
+                            raise TimeoutError("Gemini request cancelled during backoff.")
+                    else:
+                        time.sleep(delay)
                     continue
                 raise
 
         assert last_exc is not None
         raise last_exc
 
-    def _verify_model_sync(self, api_key: str, model: str) -> None:
+    def _outer_timeout_seconds(self) -> float:
+        settings = get_settings()
+        max_attempts = 1 + max(0, settings.gemini_max_retries)
+        backoff_budget = sum(min(8.0, 0.75 * (2**i)) + 0.35 for i in range(max(0, max_attempts - 1)))
+        return (settings.gemini_timeout_seconds * max_attempts) + backoff_budget + 5.0
+
+    def _verify_model_sync(
+        self,
+        api_key: str,
+        model: str,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
         client = self._build_client(api_key)
         normalized_model = _normalize_model_id(model)
         thinking_cfg = _build_thinking_config(normalized_model)
@@ -388,19 +552,24 @@ class GeminiService:
                     max_output_tokens=VERIFICATION_MAX_OUTPUT_TOKENS,
                     thinking_config=thinking_cfg,
                 ),
-            )
+            ),
+            model=normalized_model,
+            context="verification",
+            cancel_event=cancel_event,
         )
         _extract_text_or_raise(response, context="verification")
 
     async def verify_model_generation(self, api_key: str, model: str) -> None:
-        settings = get_settings()
+        normalized_model = _normalize_model_id(model)
+        cancel_event = threading.Event()
         try:
             await asyncio.wait_for(
-                asyncio.to_thread(self._verify_model_sync, api_key, model),
-                timeout=settings.gemini_timeout_seconds + 5.0,
+                asyncio.to_thread(self._verify_model_sync, api_key, normalized_model, cancel_event),
+                timeout=self._outer_timeout_seconds(),
             )
         except Exception as exc:
-            raise _map_gemini_error(exc) from exc
+            cancel_event.set()
+            raise _map_gemini_error(exc, model=normalized_model) from exc
 
     def _generate_sync(
         self,
@@ -409,6 +578,7 @@ class GeminiService:
         history: list[dict[str, str]],
         preferred_language: str,
         max_output_tokens: int,
+        cancel_event: Optional[threading.Event] = None,
     ) -> str:
         client = self._build_client(api_key)
         normalized_model = _normalize_model_id(model)
@@ -421,7 +591,10 @@ class GeminiService:
                     model=normalized_model,
                     contents=contents,
                     config=config,
-                )
+                ),
+                model=normalized_model,
+                context="chat_sync",
+                cancel_event=cancel_event,
             )
         except APIError as exc:
             if getattr(exc, "code", None) == 400 and "THINKING" in str(exc).upper():
@@ -433,7 +606,10 @@ class GeminiService:
                         model=normalized_model,
                         contents=contents_fb,
                         config=config_fb,
-                    )
+                    ),
+                    model=normalized_model,
+                    context="chat_sync_no_thinking",
+                    cancel_event=cancel_event,
                 )
             else:
                 raise
@@ -447,21 +623,25 @@ class GeminiService:
         preferred_language: str = "English",
     ) -> str:
         settings = get_settings()
+        normalized_model = _normalize_model_id(model)
         trimmed_history = history[-settings.max_context_messages :]
+        cancel_event = threading.Event()
         try:
             return await asyncio.wait_for(
                 asyncio.to_thread(
                     self._generate_sync,
                     api_key,
-                    model,
+                    normalized_model,
                     trimmed_history,
                     preferred_language,
                     settings.gemini_max_output_tokens,
+                    cancel_event,
                 ),
-                timeout=settings.gemini_timeout_seconds + 5.0,
+                timeout=self._outer_timeout_seconds(),
             )
         except Exception as exc:
-            raise _map_gemini_error(exc) from exc
+            cancel_event.set()
+            raise _map_gemini_error(exc, model=normalized_model) from exc
 
     async def generate_response_stream(
         self,
@@ -474,8 +654,10 @@ class GeminiService:
         settings = get_settings()
         trimmed_history = history[-settings.max_context_messages :]
         normalized_model = _normalize_model_id(model)
+        max_attempts = 1 + max(0, settings.gemini_max_retries)
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        cancel_event = threading.Event()
 
         def worker() -> None:
             client = self._build_client(api_key)
@@ -483,7 +665,10 @@ class GeminiService:
             emitted_any = False
             last_chunk: Any = None
 
-            for attempt in range(3):
+            for attempt in range(max_attempts):
+                if cancel_event.is_set():
+                    return
+                t0 = time.perf_counter()
                 contents, config = self._build_chat_contents_and_config(
                     normalized_model,
                     trimmed_history,
@@ -498,6 +683,8 @@ class GeminiService:
                         config=config,
                     )
                     for chunk in stream:
+                        if cancel_event.is_set():
+                            return
                         last_chunk = chunk
                         text = _extract_chunk_text(chunk)
                         if text:
@@ -506,42 +693,85 @@ class GeminiService:
 
                     if not emitted_any:
                         _raise_for_empty_response(last_chunk, context="chat_stream")
+                    duration_ms = (time.perf_counter() - t0) * 1000
+                    logger.info(
+                        "gemini_stream context=chat_stream model=%s attempt=%d/%d status=200 duration_ms=%.1f",
+                        normalized_model,
+                        attempt + 1,
+                        max_attempts,
+                        duration_ms,
+                    )
                     loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
                     return
                 except APIError as exc:
+                    duration_ms = (time.perf_counter() - t0) * 1000
                     code = getattr(exc, "code", None)
                     if code == 400 and use_thinking and "THINKING" in str(exc).upper() and not emitted_any:
                         use_thinking = False
                         continue
-                    if code in (500, 502, 503, 504) and attempt < 2 and not emitted_any:
-                        time.sleep(1.0 * (2**attempt))
+                    transient = self._is_transient_error(exc)
+                    logger.warning(
+                        "gemini_stream_error context=chat_stream model=%s attempt=%d/%d upstream_status=%s transient=%s emitted=%s duration_ms=%.1f",
+                        normalized_model,
+                        attempt + 1,
+                        max_attempts,
+                        code,
+                        transient,
+                        emitted_any,
+                        duration_ms,
+                    )
+                    if transient and attempt < max_attempts - 1 and not emitted_any:
+                        if cancel_event.wait(self._backoff_delay(attempt)):
+                            return
                         continue
-                    loop.call_soon_threadsafe(queue.put_nowait, ("error", _map_gemini_error(exc)))
+                    loop.call_soon_threadsafe(
+                        queue.put_nowait, ("error", _map_gemini_error(exc, model=normalized_model))
+                    )
                     return
                 except AppError as exc:
-                    loop.call_soon_threadsafe(queue.put_nowait, ("error", exc))
+                    loop.call_soon_threadsafe(
+                        queue.put_nowait, ("error", _map_gemini_error(exc, model=normalized_model))
+                    )
                     return
                 except Exception as exc:
-                    if attempt < 2 and not emitted_any:
-                        time.sleep(1.0 * (2**attempt))
+                    duration_ms = (time.perf_counter() - t0) * 1000
+                    transient = self._is_transient_error(exc)
+                    logger.warning(
+                        "gemini_stream_error context=chat_stream model=%s attempt=%d/%d upstream_status=%s transient=%s emitted=%s duration_ms=%.1f",
+                        normalized_model,
+                        attempt + 1,
+                        max_attempts,
+                        type(exc).__name__,
+                        transient,
+                        emitted_any,
+                        duration_ms,
+                    )
+                    if transient and attempt < max_attempts - 1 and not emitted_any:
+                        if cancel_event.wait(self._backoff_delay(attempt)):
+                            return
                         continue
-                    loop.call_soon_threadsafe(queue.put_nowait, ("error", _map_gemini_error(exc)))
+                    loop.call_soon_threadsafe(
+                        queue.put_nowait, ("error", _map_gemini_error(exc, model=normalized_model))
+                    )
                     return
 
         thread = threading.Thread(target=worker, daemon=True)
         thread.start()
 
-        while True:
-            try:
-                kind, payload = await asyncio.wait_for(
-                    queue.get(), timeout=settings.gemini_timeout_seconds + 5.0
-                )
-            except asyncio.TimeoutError as exc:
-                raise _map_gemini_error(exc) from exc
+        per_event_timeout = settings.gemini_timeout_seconds + 15.0
+        try:
+            while True:
+                try:
+                    kind, payload = await asyncio.wait_for(queue.get(), timeout=per_event_timeout)
+                except asyncio.TimeoutError as exc:
+                    cancel_event.set()
+                    raise _map_gemini_error(exc, model=normalized_model) from exc
 
-            if kind == "chunk":
-                yield payload
-            elif kind == "done":
-                return
-            elif kind == "error":
-                raise payload
+                if kind == "chunk":
+                    yield payload
+                elif kind == "done":
+                    return
+                elif kind == "error":
+                    raise payload
+        finally:
+            cancel_event.set()

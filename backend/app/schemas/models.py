@@ -28,12 +28,15 @@ class ApiSettingsResponse(BaseModel):
     has_api_key: bool
     masked_api_key: Optional[str] = None
     configured_model: str
+    selected_model: Optional[str] = None
+    available_models: list[str] = Field(default_factory=list)
     connection_status: Literal["not_configured", "saved_unverified", "verified"] = "not_configured"
     updated_at: Optional[datetime] = None
 
 
 class TestApiKeyRequest(BaseModel):
     api_key: Optional[str] = Field(default=None, max_length=256)
+    model: Optional[str] = Field(default=None, max_length=120)
 
 
 class TestApiKeyResponse(BaseModel):
@@ -45,6 +48,11 @@ class TestApiKeyResponse(BaseModel):
 
 class SaveApiKeyRequest(BaseModel):
     api_key: str = Field(..., min_length=10, max_length=256)
+    selected_model: Optional[str] = Field(default=None, max_length=120)
+
+
+class UpdateModelRequest(BaseModel):
+    selected_model: str = Field(..., min_length=3, max_length=120)
 
 
 class ChatSessionResponse(BaseModel):
@@ -80,7 +88,16 @@ class ContextMessage(BaseModel):
 class SendMessageRequest(BaseModel):
     content: str = Field(..., min_length=1, max_length=16000)
     model: Optional[str] = Field(default=None, max_length=120)
+    allow_fallback: bool = False
+    fallback_model: Optional[str] = Field(default=None, max_length=120)
+    reuse_user_message_id: Optional[str] = Field(default=None, max_length=120)
     context_messages: Optional[list[ContextMessage]] = None
+
+
+class RetryMessageRequest(BaseModel):
+    model: Optional[str] = Field(default=None, max_length=120)
+    allow_fallback: bool = False
+    fallback_model: Optional[str] = Field(default=None, max_length=120)
 
 
 class SendMessageResponse(BaseModel):

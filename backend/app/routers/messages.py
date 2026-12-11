@@ -5,17 +5,28 @@ import logging
 import time
 import uuid
 
-from fastapi import APIRouter, Depends
+from typing import Optional
+from fastapi import APIRouter, Body, Depends
 from fastapi.responses import StreamingResponse
 
 from app.core.config import get_settings
 from app.core.exceptions import AppError
 from app.core.security import rate_limiter
 from app.dependencies.auth import AuthenticatedUser, get_current_user
-from app.schemas.models import MessageResponse, SendMessageRequest, SendMessageResponse
+from app.schemas.models import (
+    MessageResponse,
+    RetryMessageRequest,
+    SendMessageRequest,
+    SendMessageResponse,
+)
 from app.services.database_service import DatabaseService
 from app.services.encryption_service import EncryptionService
-from app.services.gemini_service import GeminiService, _normalize_model_id
+from app.services.gemini_service import (
+    GeminiService,
+    _normalize_model_id,
+    get_fallback_model,
+    is_fallback_eligible,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +56,7 @@ def _extract_gemini_config(
     api_settings: dict | None,
     profile: dict,
     encryption: EncryptionService,
+    requested_model: Optional[str] = None,
 ) -> tuple[str, str, str]:
     if not api_settings or not api_settings.get("encrypted_api_key"):
         raise AppError(
@@ -54,9 +66,72 @@ def _extract_gemini_config(
             action="configure_api_key",
         )
     api_key = encryption.decrypt_api_key(api_settings["encrypted_api_key"])
-    model = _normalize_model_id(get_settings().gemini_model)
+    raw_model = (
+        requested_model.strip()
+        if requested_model and requested_model.strip()
+        else (api_settings.get("selected_model") or get_settings().gemini_model)
+    )
+    model = _normalize_model_id(str(raw_model))
     preferred_language = profile.get("preferred_language") or "English"
     return api_key, model, preferred_language
+
+
+def _serialize_sse_error(exc: AppError, primary_model: str) -> dict:
+    fallback_hint = exc.fallback_model or (
+        get_fallback_model(primary_model) if is_fallback_eligible(exc) else None
+    )
+    err_obj = {
+        "code": exc.error_code,
+        "message": exc.message,
+        "detail": exc.detail,
+        "retryable": exc.retryable,
+        "action": exc.action,
+    }
+    if fallback_hint:
+        err_obj["fallback_model"] = fallback_hint
+    return err_obj
+
+
+async def _generate_with_optional_fallback(
+    gemini: GeminiService,
+    *,
+    api_key: str,
+    model: str,
+    history: list[dict[str, str]],
+    preferred_language: str,
+    allow_fallback: bool,
+    fallback_model: Optional[str],
+    user_id: str,
+) -> tuple[str, str, bool]:
+    try:
+        reply_text = await gemini.generate_response(
+            api_key=api_key,
+            model=model,
+            history=history,
+            preferred_language=preferred_language,
+        )
+        return reply_text, model, False
+    except AppError as exc:
+        if allow_fallback and is_fallback_eligible(exc):
+            fb = get_fallback_model(model, fallback_model)
+            if fb and fb != model:
+                logger.info(
+                    "gemini_fallback user_id=%s from_model=%s to_model=%s reason=%s",
+                    user_id,
+                    model,
+                    fb,
+                    exc.error_code,
+                )
+                reply_text = await gemini.generate_response(
+                    api_key=api_key,
+                    model=fb,
+                    history=history,
+                    preferred_language=preferred_language,
+                )
+                return reply_text, fb, True
+        if is_fallback_eligible(exc) and not exc.fallback_model:
+            exc.fallback_model = get_fallback_model(model, fallback_model)
+        raise
 
 
 def _sse_event(event: str, data: dict) -> str:
@@ -102,7 +177,7 @@ async def send_message_stream(
         )
         db_fetch_ms = (time.perf_counter() - t_start) * 1000
         api_key, model, preferred_language = _extract_gemini_config(
-            api_settings, profile, encryption
+            api_settings, profile, encryption, body.model
         )
         history = [
             {"role": m.role, "content": m.content}
@@ -128,22 +203,59 @@ async def send_message_stream(
             chunks: list[str] = []
             t_gem_start = time.perf_counter()
             ttft_ms: float | None = None
+            used_model = model
+            fallback_used = False
             try:
-                async for chunk in gemini.generate_response_stream(
-                    api_key=api_key,
-                    model=model,
-                    history=history,
-                    preferred_language=preferred_language,
-                ):
-                    if ttft_ms is None:
-                        ttft_ms = (time.perf_counter() - t_gem_start) * 1000
-                    chunks.append(chunk)
-                    yield _sse_event("chunk", {"text": chunk})
+                try:
+                    async for chunk in gemini.generate_response_stream(
+                        api_key=api_key,
+                        model=model,
+                        history=history,
+                        preferred_language=preferred_language,
+                    ):
+                        if ttft_ms is None:
+                            ttft_ms = (time.perf_counter() - t_gem_start) * 1000
+                        chunks.append(chunk)
+                        yield _sse_event("chunk", {"text": chunk})
+                except AppError as primary_exc:
+                    if (
+                        not chunks
+                        and body.allow_fallback
+                        and is_fallback_eligible(primary_exc)
+                    ):
+                        fb = get_fallback_model(model, body.fallback_model)
+                        if fb and fb != model:
+                            logger.info(
+                                "gemini_stream_fallback user_id=%s from_model=%s to_model=%s reason=%s",
+                                user.id,
+                                model,
+                                fb,
+                                primary_exc.error_code,
+                            )
+                            used_model = fb
+                            fallback_used = True
+                            async for chunk in gemini.generate_response_stream(
+                                api_key=api_key,
+                                model=fb,
+                                history=history,
+                                preferred_language=preferred_language,
+                            ):
+                                if ttft_ms is None:
+                                    ttft_ms = (time.perf_counter() - t_gem_start) * 1000
+                                chunks.append(chunk)
+                                yield _sse_event("chunk", {"text": chunk})
+                        else:
+                            raise
+                    else:
+                        raise
 
                 gem_total_ms = (time.perf_counter() - t_gem_start) * 1000
                 logger.info(
-                    "chat_stream temporary model=%s db_fetch_ms=%.1f ttft_ms=%.1f gemini_total_ms=%.1f",
+                    "chat_stream temporary user_id=%s selected_model=%s used_model=%s fallback_used=%s db_fetch_ms=%.1f ttft_ms=%.1f gemini_total_ms=%.1f",
+                    user.id,
                     model,
+                    used_model,
+                    fallback_used,
                     db_fetch_ms,
                     ttft_ms or gem_total_ms,
                     gem_total_ms,
@@ -153,7 +265,7 @@ async def send_message_stream(
                     session_id="temporary",
                     role="assistant",
                     content="".join(chunks).strip(),
-                    model=model,
+                    model=used_model,
                     status="completed",
                     created_at=datetime.now(timezone.utc),
                 )
@@ -161,17 +273,18 @@ async def send_message_stream(
                     "done", {"assistant_message": assistant_msg.model_dump(mode="json")}
                 )
             except AppError as exc:
+                gem_total_ms = (time.perf_counter() - t_gem_start) * 1000
+                logger.warning(
+                    "chat_stream_error temporary user_id=%s model=%s error_code=%s upstream_detail=%s duration_ms=%.1f",
+                    user.id,
+                    used_model,
+                    exc.error_code,
+                    exc.detail,
+                    gem_total_ms,
+                )
                 yield _sse_event(
                     "error",
-                    {
-                        "error": {
-                            "code": exc.error_code,
-                            "message": exc.message,
-                            "detail": exc.detail,
-                            "retryable": exc.retryable,
-                            "action": exc.action,
-                        }
-                    },
+                    {"error": _serialize_sse_error(exc, used_model)},
                 )
 
         return StreamingResponse(temp_event_generator(), media_type="text/event-stream")
@@ -185,20 +298,25 @@ async def send_message_stream(
     )
     db_fetch_ms = (time.perf_counter() - t_start) * 1000
     api_key, model, preferred_language = _extract_gemini_config(
-        api_settings, profile, encryption
+        api_settings, profile, encryption, body.model
     )
 
-    user_msg_record = await asyncio.to_thread(
-        db.create_message,
-        user.id,
-        chat_id,
-        "user",
-        content,
-        None,
-        "completed",
-        False,
-        False,
-    )
+    if body.reuse_user_message_id:
+        user_msg_record = await asyncio.to_thread(
+            db.get_message, user.id, chat_id, body.reuse_user_message_id
+        )
+    else:
+        user_msg_record = await asyncio.to_thread(
+            db.create_message,
+            user.id,
+            chat_id,
+            "user",
+            content,
+            None,
+            "completed",
+            False,
+            False,
+        )
     user_msg = MessageResponse(**user_msg_record)
 
     new_title: str | None = None
@@ -209,7 +327,7 @@ async def send_message_stream(
     history = [
         {"role": m["role"], "content": m["content"]}
         for m in existing_messages
-        if m.get("status") == "completed"
+        if m.get("status") == "completed" and m.get("id") != user_msg.id
     ]
     history.append({"role": "user", "content": content})
 
@@ -221,17 +339,51 @@ async def send_message_stream(
         chunks: list[str] = []
         t_gem_start = time.perf_counter()
         ttft_ms: float | None = None
+        used_model = model
+        fallback_used = False
         try:
-            async for chunk in gemini.generate_response_stream(
-                api_key=api_key,
-                model=model,
-                history=history,
-                preferred_language=preferred_language,
-            ):
-                if ttft_ms is None:
-                    ttft_ms = (time.perf_counter() - t_gem_start) * 1000
-                chunks.append(chunk)
-                yield _sse_event("chunk", {"text": chunk})
+            try:
+                async for chunk in gemini.generate_response_stream(
+                    api_key=api_key,
+                    model=model,
+                    history=history,
+                    preferred_language=preferred_language,
+                ):
+                    if ttft_ms is None:
+                        ttft_ms = (time.perf_counter() - t_gem_start) * 1000
+                    chunks.append(chunk)
+                    yield _sse_event("chunk", {"text": chunk})
+            except AppError as primary_exc:
+                if (
+                    not chunks
+                    and body.allow_fallback
+                    and is_fallback_eligible(primary_exc)
+                ):
+                    fb = get_fallback_model(model, body.fallback_model)
+                    if fb and fb != model:
+                        logger.info(
+                            "gemini_stream_fallback user_id=%s from_model=%s to_model=%s reason=%s",
+                            user.id,
+                            model,
+                            fb,
+                            primary_exc.error_code,
+                        )
+                        used_model = fb
+                        fallback_used = True
+                        async for chunk in gemini.generate_response_stream(
+                            api_key=api_key,
+                            model=fb,
+                            history=history,
+                            preferred_language=preferred_language,
+                        ):
+                            if ttft_ms is None:
+                                ttft_ms = (time.perf_counter() - t_gem_start) * 1000
+                            chunks.append(chunk)
+                            yield _sse_event("chunk", {"text": chunk})
+                    else:
+                        raise
+                else:
+                    raise
 
             gem_total_ms = (time.perf_counter() - t_gem_start) * 1000
             t_save = time.perf_counter()
@@ -241,15 +393,18 @@ async def send_message_stream(
                 chat_id,
                 "assistant",
                 "".join(chunks).strip(),
-                model,
+                used_model,
                 "completed",
                 False,
                 True,
             )
             db_save_ms = (time.perf_counter() - t_save) * 1000
             logger.info(
-                "chat_stream model=%s db_fetch_ms=%.1f ttft_ms=%.1f gemini_total_ms=%.1f db_save_ms=%.1f",
+                "chat_stream user_id=%s selected_model=%s used_model=%s fallback_used=%s db_fetch_ms=%.1f ttft_ms=%.1f gemini_total_ms=%.1f db_save_ms=%.1f",
+                user.id,
                 model,
+                used_model,
+                fallback_used,
                 db_fetch_ms,
                 ttft_ms or gem_total_ms,
                 gem_total_ms,
@@ -260,13 +415,22 @@ async def send_message_stream(
                 "done", {"assistant_message": assistant_msg.model_dump(mode="json")}
             )
         except AppError as exc:
+            gem_total_ms = (time.perf_counter() - t_gem_start) * 1000
+            logger.warning(
+                "chat_stream_error user_id=%s model=%s error_code=%s upstream_detail=%s duration_ms=%.1f",
+                user.id,
+                used_model,
+                exc.error_code,
+                exc.detail,
+                gem_total_ms,
+            )
             err_record = await asyncio.to_thread(
                 db.create_message,
                 user.id,
                 chat_id,
                 "assistant",
                 exc.message,
-                model,
+                used_model,
                 "error",
                 False,
                 True,
@@ -275,13 +439,7 @@ async def send_message_stream(
             yield _sse_event(
                 "error",
                 {
-                    "error": {
-                        "code": exc.error_code,
-                        "message": exc.message,
-                        "detail": exc.detail,
-                        "retryable": exc.retryable,
-                        "action": exc.action,
-                    },
+                    "error": _serialize_sse_error(exc, used_model),
                     "assistant_message": assistant_err.model_dump(mode="json"),
                 },
             )
@@ -316,7 +474,7 @@ async def send_message(
             asyncio.to_thread(db.get_or_create_profile, user.id, user.full_name, user.avatar_url),
         )
         api_key, model, preferred_language = _extract_gemini_config(
-            api_settings, profile, encryption
+            api_settings, profile, encryption, body.model
         )
         now = datetime.now(timezone.utc)
         history = [
@@ -324,11 +482,15 @@ async def send_message(
             for m in (body.context_messages or [])
         ]
         history.append({"role": "user", "content": content})
-        reply_text = await gemini.generate_response(
+        reply_text, used_model, _fallback_used = await _generate_with_optional_fallback(
+            gemini,
             api_key=api_key,
             model=model,
             history=history,
             preferred_language=preferred_language,
+            allow_fallback=body.allow_fallback,
+            fallback_model=body.fallback_model,
+            user_id=user.id,
         )
         user_msg = MessageResponse(
             id=str(uuid.uuid4()),
@@ -344,7 +506,7 @@ async def send_message(
             session_id="temporary",
             role="assistant",
             content=reply_text,
-            model=model,
+            model=used_model,
             status="completed",
             created_at=datetime.now(timezone.utc),
         )
@@ -362,20 +524,25 @@ async def send_message(
     )
     db_fetch_ms = (time.perf_counter() - t_start) * 1000
     api_key, model, preferred_language = _extract_gemini_config(
-        api_settings, profile, encryption
+        api_settings, profile, encryption, body.model
     )
 
-    user_msg_record = await asyncio.to_thread(
-        db.create_message,
-        user.id,
-        chat_id,
-        "user",
-        content,
-        None,
-        "completed",
-        False,
-        False,
-    )
+    if body.reuse_user_message_id:
+        user_msg_record = await asyncio.to_thread(
+            db.get_message, user.id, chat_id, body.reuse_user_message_id
+        )
+    else:
+        user_msg_record = await asyncio.to_thread(
+            db.create_message,
+            user.id,
+            chat_id,
+            "user",
+            content,
+            None,
+            "completed",
+            False,
+            False,
+        )
 
     new_title: str | None = None
     if session.get("title") == "New chat" and not existing_messages:
@@ -385,19 +552,32 @@ async def send_message(
     history = [
         {"role": m["role"], "content": m["content"]}
         for m in existing_messages
-        if m.get("status") == "completed"
+        if m.get("status") == "completed" and m.get("id") != user_msg_record["id"]
     ]
     history.append({"role": "user", "content": content})
 
     t_gem = time.perf_counter()
     try:
-        reply_text = await gemini.generate_response(
+        reply_text, used_model, fallback_used = await _generate_with_optional_fallback(
+            gemini,
             api_key=api_key,
             model=model,
             history=history,
             preferred_language=preferred_language,
+            allow_fallback=body.allow_fallback,
+            fallback_model=body.fallback_model,
+            user_id=user.id,
         )
     except AppError as exc:
+        gem_ms = (time.perf_counter() - t_gem) * 1000
+        logger.warning(
+            "chat_sync_error user_id=%s model=%s error_code=%s upstream_detail=%s duration_ms=%.1f",
+            user.id,
+            model,
+            exc.error_code,
+            exc.detail,
+            gem_ms,
+        )
         await asyncio.to_thread(
             db.create_message,
             user.id,
@@ -418,14 +598,17 @@ async def send_message(
         chat_id,
         "assistant",
         reply_text,
-        model,
+        used_model,
         "completed",
         False,
         True,
     )
     logger.info(
-        "chat_sync model=%s db_fetch_ms=%.1f gemini_ms=%.1f",
+        "chat_sync user_id=%s selected_model=%s used_model=%s fallback_used=%s db_fetch_ms=%.1f gemini_ms=%.1f",
+        user.id,
         model,
+        used_model,
+        fallback_used,
         db_fetch_ms,
         gem_ms,
     )
@@ -441,6 +624,7 @@ async def send_message(
 async def retry_message(
     chat_id: str,
     message_id: str,
+    body: Optional[RetryMessageRequest] = Body(default=None),
     user: AuthenticatedUser = Depends(get_current_user),
     db: DatabaseService = Depends(get_db),
     encryption: EncryptionService = Depends(get_encryption),
@@ -474,14 +658,32 @@ async def retry_message(
             message="Could not find the preceding user prompt to retry.",
         )
 
+    req_model = body.model if body else None
+    allow_fallback = body.allow_fallback if body else False
+    fallback_model = body.fallback_model if body else None
+
     api_key, model, preferred_language = _extract_gemini_config(
-        api_settings, profile, encryption
+        api_settings, profile, encryption, req_model
     )
-    reply_text = await gemini.generate_response(
+    t_gem = time.perf_counter()
+    reply_text, used_model, fallback_used = await _generate_with_optional_fallback(
+        gemini,
         api_key=api_key,
         model=model,
         history=history,
         preferred_language=preferred_language,
+        allow_fallback=allow_fallback,
+        fallback_model=fallback_model,
+        user_id=user.id,
+    )
+    gem_ms = (time.perf_counter() - t_gem) * 1000
+    logger.info(
+        "chat_retry user_id=%s selected_model=%s used_model=%s fallback_used=%s gemini_ms=%.1f",
+        user.id,
+        model,
+        used_model,
+        fallback_used,
+        gem_ms,
     )
 
     updated = await asyncio.to_thread(
@@ -490,7 +692,7 @@ async def retry_message(
         chat_id,
         message_id,
         reply_text,
-        model,
+        used_model,
         "completed",
     )
     return MessageResponse(**updated)
@@ -500,6 +702,7 @@ async def retry_message(
 async def regenerate_message(
     chat_id: str,
     message_id: str,
+    body: Optional[RetryMessageRequest] = Body(default=None),
     user: AuthenticatedUser = Depends(get_current_user),
     db: DatabaseService = Depends(get_db),
     encryption: EncryptionService = Depends(get_encryption),
@@ -508,6 +711,7 @@ async def regenerate_message(
     return await retry_message(
         chat_id=chat_id,
         message_id=message_id,
+        body=body,
         user=user,
         db=db,
         encryption=encryption,

@@ -18,6 +18,8 @@ export interface ApiSettings {
   has_api_key: boolean;
   masked_api_key: string | null;
   configured_model: string;
+  selected_model?: string | null;
+  available_models?: string[];
   connection_status: "not_configured" | "saved_unverified" | "verified";
   updated_at: string | null;
 }
@@ -58,6 +60,7 @@ export interface ApiErrorPayload {
   message: string;
   detail?: string | null;
   retryable?: boolean;
+  fallback_model?: string | null;
   action?:
     | "configure_api_key"
     | "update_api_key"

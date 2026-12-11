@@ -35,7 +35,12 @@ class Settings:
         default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
         or "gemini-2.5-flash"
     )
-    gemini_timeout_seconds: float = 45.0
+    gemini_timeout_seconds: float = field(
+        default_factory=lambda: float(os.getenv("GEMINI_TIMEOUT_SECONDS", "45.0"))
+    )
+    gemini_max_retries: int = field(
+        default_factory=lambda: max(0, min(int(os.getenv("GEMINI_MAX_RETRIES", "2")), 4))
+    )
     gemini_max_output_tokens: int = 4096
     max_context_messages: int = 20
     max_message_length: int = 16000

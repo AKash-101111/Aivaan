@@ -17,7 +17,7 @@ import type { Message } from "../../types";
 interface MessageListProps {
   messages: Message[];
   isGenerating: boolean;
-  onRetry: (messageId: string) => void;
+  onRetry: (messageId: string, options?: { allowFallback?: boolean; fallbackModel?: string }) => void;
   onRegenerate: (messageId: string) => void;
   onOpenApiSettings: () => void;
 }
@@ -81,10 +81,12 @@ function CodeBlock({
 function AssistantErrorCard({
   message,
   onRetry,
+  onRetryWithFallback,
   onOpenApiSettings,
 }: {
   message: Message;
   onRetry: () => void;
+  onRetryWithFallback?: (fallbackModel: string) => void;
   onOpenApiSettings: () => void;
 }) {
   const meta = message.errorMeta;
@@ -92,6 +94,9 @@ function AssistantErrorCard({
     meta?.code === "QUOTA_EXCEEDED" ||
     message.content.toLowerCase().includes("usage limit") ||
     message.content.toLowerCase().includes("quota has been exceeded");
+  const isRateLimited = meta?.code === "RATE_LIMITED";
+  const isHighDemand = meta?.code === "GEMINI_UNAVAILABLE";
+  const isTimeout = meta?.code === "GEMINI_TIMEOUT";
   const isMissingKey = meta?.code === "MISSING_API_KEY";
   const isInvalidKey =
     meta?.code === "INVALID_API_KEY" ||
@@ -99,6 +104,7 @@ function AssistantErrorCard({
     meta?.code === "BILLING_REQUIRED";
   const isModelError =
     meta?.code === "UNSUPPORTED_MODEL" || meta?.action === "change_model";
+  const fallbackModel = meta?.fallback_model;
 
   return (
     <div className="rounded-2xl border border-[#DC2626]/30 bg-[#DC2626]/5 p-4 dark:border-[#DC2626]/40 dark:bg-[#DC2626]/10">
@@ -107,7 +113,13 @@ function AssistantErrorCard({
         <div className="min-w-0 flex-1">
           <h4 className="text-sm font-semibold text-[#18181B] dark:text-[#FAFAFA]">
             {isQuota
-              ? "API limit reached"
+              ? "API quota exceeded"
+              : isRateLimited
+              ? "Rate limit reached"
+              : isHighDemand
+              ? "Gemini is experiencing high demand"
+              : isTimeout
+              ? "Request timed out"
               : isMissingKey
               ? "Gemini API key required"
               : isModelError
@@ -142,6 +154,16 @@ function AssistantErrorCard({
               >
                 <RefreshCw className="h-3.5 w-3.5" />
                 <span>Retry</span>
+              </button>
+            )}
+            {fallbackModel && onRetryWithFallback && (
+              <button
+                type="button"
+                onClick={() => onRetryWithFallback(fallbackModel)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#6366F1]/40 bg-[#6366F1]/10 px-3 py-1.5 text-xs font-medium text-[#6366F1] transition hover:bg-[#6366F1]/20 dark:text-[#818CF8]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Try with {fallbackModel}</span>
               </button>
             )}
             {(isQuota ||
@@ -235,6 +257,9 @@ export function MessageList({
                     <AssistantErrorCard
                       message={msg}
                       onRetry={() => onRetry(msg.id)}
+                      onRetryWithFallback={(fbModel) =>
+                        onRetry(msg.id, { allowFallback: true, fallbackModel: fbModel })
+                      }
                       onOpenApiSettings={onOpenApiSettings}
                     />
                   ) : (

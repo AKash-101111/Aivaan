@@ -13,10 +13,15 @@ from app.schemas.models import (
     SaveApiKeyRequest,
     TestApiKeyRequest,
     TestApiKeyResponse,
+    UpdateModelRequest,
 )
 from app.services.database_service import DatabaseService
 from app.services.encryption_service import EncryptionService
-from app.services.gemini_service import GeminiService, _normalize_model_id
+from app.services.gemini_service import (
+    GeminiService,
+    SUPPORTED_GEMINI_MODELS,
+    _normalize_model_id,
+)
 
 router = APIRouter(prefix="/api/settings", tags=["API Settings"])
 
@@ -66,20 +71,30 @@ def get_gemini() -> GeminiService:
     return GeminiService()
 
 
+def _resolve_user_model(record: dict | None, requested_model: str | None = None) -> str:
+    if requested_model and requested_model.strip():
+        return _normalize_model_id(requested_model)
+    if record and record.get("selected_model"):
+        return _normalize_model_id(str(record["selected_model"]))
+    return _normalize_model_id(get_settings().gemini_model)
+
+
 @router.get("", response_model=ApiSettingsResponse)
 def get_api_settings(
     user: AuthenticatedUser = Depends(get_current_user),
     db: DatabaseService = Depends(get_db),
     encryption: EncryptionService = Depends(get_encryption),
 ) -> ApiSettingsResponse:
-    configured_model = _normalize_model_id(get_settings().gemini_model)
     record = db.get_api_settings(user.id)
+    selected_model = _resolve_user_model(record)
     if not record or not record.get("encrypted_api_key"):
         return ApiSettingsResponse(
             provider="google_gemini",
             has_api_key=False,
             masked_api_key=None,
-            configured_model=configured_model,
+            configured_model=selected_model,
+            selected_model=selected_model,
+            available_models=list(SUPPORTED_GEMINI_MODELS),
             connection_status="not_configured",
             updated_at=record.get("updated_at") if record else None,
         )
@@ -87,7 +102,7 @@ def get_api_settings(
     connection_status: str = "saved_unverified"
     try:
         plain_key = encryption.decrypt_api_key(record["encrypted_api_key"])
-        if _is_recently_verified(user.id, plain_key, configured_model):
+        if _is_recently_verified(user.id, plain_key, selected_model):
             connection_status = "verified"
     except AppError:
         connection_status = "saved_unverified"
@@ -96,7 +111,9 @@ def get_api_settings(
         provider="google_gemini",
         has_api_key=True,
         masked_api_key=mask_api_key(record.get("key_last_four")),
-        configured_model=configured_model,
+        configured_model=selected_model,
+        selected_model=selected_model,
+        available_models=list(SUPPORTED_GEMINI_MODELS),
         connection_status=connection_status,  # type: ignore[arg-type]
         updated_at=record.get("updated_at"),
     )
@@ -110,7 +127,8 @@ async def test_api_key(
     encryption: EncryptionService = Depends(get_encryption),
     gemini: GeminiService = Depends(get_gemini),
 ) -> TestApiKeyResponse:
-    configured_model = _normalize_model_id(get_settings().gemini_model)
+    record = db.get_api_settings(user.id)
+    selected_model = _resolve_user_model(record, body.model)
     api_key = body.api_key.strip() if body.api_key else None
     if api_key is not None and len(api_key) < 10:
         raise AppError(
@@ -121,7 +139,6 @@ async def test_api_key(
         )
 
     if not api_key:
-        record = db.get_api_settings(user.id)
         if not record or not record.get("encrypted_api_key"):
             raise AppError(
                 status_code=400,
@@ -131,14 +148,14 @@ async def test_api_key(
             )
         api_key = encryption.decrypt_api_key(record["encrypted_api_key"])
 
-    await gemini.verify_model_generation(api_key, configured_model)
-    _mark_verified(user.id, api_key, configured_model)
+    await gemini.verify_model_generation(api_key, selected_model)
+    _mark_verified(user.id, api_key, selected_model)
 
     return TestApiKeyResponse(
         valid=True,
         status="verified",
-        message=f"Connection verified using {configured_model}.",
-        model=configured_model,
+        message=f"Connection verified using {selected_model}.",
+        model=selected_model,
     )
 
 
@@ -150,7 +167,8 @@ async def save_api_key(
     encryption: EncryptionService = Depends(get_encryption),
     gemini: GeminiService = Depends(get_gemini),
 ) -> ApiSettingsResponse:
-    configured_model = _normalize_model_id(get_settings().gemini_model)
+    existing = db.get_api_settings(user.id)
+    selected_model = _resolve_user_model(existing, body.selected_model)
     plain_key = body.api_key.strip()
     if len(plain_key) < 10:
         raise AppError(
@@ -160,23 +178,62 @@ async def save_api_key(
             action="update_api_key",
         )
 
-    if not _is_recently_verified(user.id, plain_key, configured_model):
-        await gemini.verify_model_generation(plain_key, configured_model)
-        _mark_verified(user.id, plain_key, configured_model)
+    if not _is_recently_verified(user.id, plain_key, selected_model):
+        await gemini.verify_model_generation(plain_key, selected_model)
+        _mark_verified(user.id, plain_key, selected_model)
 
     encrypted_key, last_four = encryption.encrypt_api_key(plain_key)
     saved = db.upsert_api_settings(
         user_id=user.id,
         encrypted_api_key=encrypted_key,
         key_last_four=last_four,
-        selected_model=configured_model,
+        selected_model=selected_model,
     )
     return ApiSettingsResponse(
         provider="google_gemini",
         has_api_key=True,
         masked_api_key=mask_api_key(saved.get("key_last_four")),
-        configured_model=configured_model,
+        configured_model=selected_model,
+        selected_model=selected_model,
+        available_models=list(SUPPORTED_GEMINI_MODELS),
         connection_status="verified",
+        updated_at=saved.get("updated_at"),
+    )
+
+
+@router.patch("/model", response_model=ApiSettingsResponse)
+def update_selected_model(
+    body: UpdateModelRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+    db: DatabaseService = Depends(get_db),
+    encryption: EncryptionService = Depends(get_encryption),
+) -> ApiSettingsResponse:
+    selected_model = _normalize_model_id(body.selected_model)
+    saved = db.upsert_api_settings(
+        user_id=user.id,
+        encrypted_api_key=None,
+        key_last_four=None,
+        selected_model=selected_model,
+    )
+    has_key = bool(saved.get("encrypted_api_key"))
+    connection_status: str = "not_configured"
+    if has_key:
+        connection_status = "saved_unverified"
+        try:
+            plain_key = encryption.decrypt_api_key(saved["encrypted_api_key"])
+            if _is_recently_verified(user.id, plain_key, selected_model):
+                connection_status = "verified"
+        except AppError:
+            connection_status = "saved_unverified"
+
+    return ApiSettingsResponse(
+        provider="google_gemini",
+        has_api_key=has_key,
+        masked_api_key=mask_api_key(saved.get("key_last_four")) if has_key else None,
+        configured_model=selected_model,
+        selected_model=selected_model,
+        available_models=list(SUPPORTED_GEMINI_MODELS),
+        connection_status=connection_status,  # type: ignore[arg-type]
         updated_at=saved.get("updated_at"),
     )
 
@@ -186,15 +243,17 @@ def delete_api_key(
     user: AuthenticatedUser = Depends(get_current_user),
     db: DatabaseService = Depends(get_db),
 ) -> ApiSettingsResponse:
-    configured_model = _normalize_model_id(get_settings().gemini_model)
     db.remove_api_key(user.id)
     _clear_user_verifications(user.id)
     record = db.get_api_settings(user.id)
+    selected_model = _resolve_user_model(record)
     return ApiSettingsResponse(
         provider="google_gemini",
         has_api_key=False,
         masked_api_key=None,
-        configured_model=configured_model,
+        configured_model=selected_model,
+        selected_model=selected_model,
+        available_models=list(SUPPORTED_GEMINI_MODELS),
         connection_status="not_configured",
         updated_at=record.get("updated_at") if record else None,
     )
